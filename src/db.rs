@@ -1,0 +1,422 @@
+use anyhow::Context;
+use sqlx::{
+    sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions},
+    FromRow, SqlitePool,
+};
+use std::str::FromStr;
+
+#[derive(Debug, Clone, FromRow, PartialEq, Eq)]
+pub struct MemberStat {
+    pub user_id: i64,
+    pub display_name: String,
+    pub message_count: i64,
+    pub last_seen: i64,
+}
+
+#[derive(Debug, Clone, FromRow, PartialEq, Eq)]
+pub struct StoredMessage {
+    pub id: i64,
+    pub chat_id: i64,
+    pub user_id: i64,
+    pub display_name: String,
+    pub content: String,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, FromRow, PartialEq, Eq)]
+pub struct EventRecord {
+    pub id: i64,
+    pub chat_id: i64,
+    pub description: String,
+    pub created_by: String,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActivityReport {
+    pub top_active: Vec<MemberStat>,
+    pub ghosts: Vec<MemberStat>,
+}
+
+/// Inicializa el pool de SQLite con modo WAL, timeout de espera y esquema base.
+pub async fn init_pool(database_url: &str) -> anyhow::Result<SqlitePool> {
+    let is_memory = database_url.contains(":memory:");
+
+    let mut connect_opts = SqliteConnectOptions::from_str(database_url)
+        .with_context(|| format!("URL de SQLite inválida: {database_url}"))?
+        .create_if_missing(true)
+        .busy_timeout(std::time::Duration::from_secs(5));
+
+    if !is_memory {
+        connect_opts = connect_opts.journal_mode(SqliteJournalMode::Wal);
+    }
+
+    let pool = SqlitePoolOptions::new()
+        .max_connections(if is_memory { 1 } else { 5 })
+        .connect_with(connect_opts)
+        .await
+        .context("No se pudo conectar a SQLite")?;
+
+    init_schema(&pool).await?;
+    Ok(pool)
+}
+
+/// Crea las tablas e índices requeridos si no existen.
+pub async fn init_schema(pool: &SqlitePool) -> anyhow::Result<()> {
+    sqlx::query(
+        r#"
+        CREATE TABLE IF NOT EXISTS members (
+            chat_id INTEGER NOT NULL,
+            user_id INTEGER NOT NULL,
+            display_name TEXT NOT NULL,
+            message_count INTEGER NOT NULL DEFAULT 0,
+            last_seen INTEGER NOT NULL,
+            PRIMARY KEY (chat_id, user_id)
+        );
+        "#,
+    )
+    .execute(pool)
+    .await
+    .context("Error creando tabla members")?;
+
+    sqlx::query(
+        r#"
+        CREATE TABLE IF NOT EXISTS messages (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            chat_id INTEGER NOT NULL,
+            user_id INTEGER NOT NULL,
+            display_name TEXT NOT NULL,
+            content TEXT NOT NULL,
+            created_at INTEGER NOT NULL
+        );
+        "#,
+    )
+    .execute(pool)
+    .await
+    .context("Error creando tabla messages")?;
+
+    sqlx::query(
+        r#"
+        CREATE INDEX IF NOT EXISTS idx_messages_chat_created
+            ON messages (chat_id, created_at DESC, id DESC);
+        "#,
+    )
+    .execute(pool)
+    .await
+    .context("Error creando índice de messages")?;
+
+    sqlx::query(
+        r#"
+        CREATE TABLE IF NOT EXISTS events (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            chat_id INTEGER NOT NULL,
+            description TEXT NOT NULL,
+            created_by TEXT NOT NULL,
+            created_at INTEGER NOT NULL
+        );
+        "#,
+    )
+    .execute(pool)
+    .await
+    .context("Error creando tabla events")?;
+
+    sqlx::query(
+        r#"
+        CREATE INDEX IF NOT EXISTS idx_events_chat_created
+            ON events (chat_id, created_at DESC, id DESC);
+        "#,
+    )
+    .execute(pool)
+    .await
+    .context("Error creando índice de events")?;
+
+    Ok(())
+}
+
+/// Registra un mensaje de usuario real y actualiza su contador de actividad en una transacción.
+pub async fn record_message(
+    pool: &SqlitePool,
+    chat_id: i64,
+    user_id: i64,
+    display_name: &str,
+    content: &str,
+    timestamp: i64,
+) -> anyhow::Result<()> {
+    let mut tx = pool.begin().await.context("Error iniciando transacción")?;
+
+    sqlx::query(
+        r#"
+        INSERT INTO members (chat_id, user_id, display_name, message_count, last_seen)
+        VALUES (?, ?, ?, 1, ?)
+        ON CONFLICT(chat_id, user_id) DO UPDATE SET
+            display_name = excluded.display_name,
+            message_count = members.message_count + 1,
+            last_seen = MAX(members.last_seen, excluded.last_seen);
+        "#,
+    )
+    .bind(chat_id)
+    .bind(user_id)
+    .bind(display_name)
+    .bind(timestamp)
+    .execute(&mut *tx)
+    .await
+    .context("Error actualizando miembro")?;
+
+    sqlx::query(
+        r#"
+        INSERT INTO messages (chat_id, user_id, display_name, content, created_at)
+        VALUES (?, ?, ?, ?, ?);
+        "#,
+    )
+    .bind(chat_id)
+    .bind(user_id)
+    .bind(display_name)
+    .bind(content)
+    .bind(timestamp)
+    .execute(&mut *tx)
+    .await
+    .context("Error guardando mensaje")?;
+
+    tx.commit().await.context("Error confirmando transacción")?;
+    Ok(())
+}
+
+/// Recupera los últimos `limit` mensajes del chat ordenados cronológicamente (del más viejo al más nuevo).
+pub async fn get_recent_messages(
+    pool: &SqlitePool,
+    chat_id: i64,
+    limit: i64,
+) -> anyhow::Result<Vec<StoredMessage>> {
+    let mut rows: Vec<StoredMessage> = sqlx::query_as(
+        r#"
+        SELECT id, chat_id, user_id, display_name, content, created_at
+        FROM messages
+        WHERE chat_id = ?
+        ORDER BY created_at DESC, id DESC
+        LIMIT ?;
+        "#,
+    )
+    .bind(chat_id)
+    .bind(limit)
+    .fetch_all(pool)
+    .await
+    .context("Error consultando mensajes recientes")?;
+
+    rows.reverse();
+    Ok(rows)
+}
+
+/// Obtiene el Top N más activos y el Top N con menos mensajes (> 0).
+pub async fn get_activity_report(
+    pool: &SqlitePool,
+    chat_id: i64,
+    limit: i64,
+) -> anyhow::Result<ActivityReport> {
+    let top_active: Vec<MemberStat> = sqlx::query_as(
+        r#"
+        SELECT user_id, display_name, message_count, last_seen
+        FROM members
+        WHERE chat_id = ? AND message_count > 0
+        ORDER BY message_count DESC, last_seen DESC
+        LIMIT ?;
+        "#,
+    )
+    .bind(chat_id)
+    .bind(limit)
+    .fetch_all(pool)
+    .await
+    .context("Error consultando top activos")?;
+
+    let ghosts: Vec<MemberStat> = sqlx::query_as(
+        r#"
+        SELECT user_id, display_name, message_count, last_seen
+        FROM members
+        WHERE chat_id = ? AND message_count > 0
+        ORDER BY message_count ASC, last_seen ASC
+        LIMIT ?;
+        "#,
+    )
+    .bind(chat_id)
+    .bind(limit)
+    .fetch_all(pool)
+    .await
+    .context("Error consultando fantasmas")?;
+
+    Ok(ActivityReport { top_active, ghosts })
+}
+
+/// Guarda un nuevo evento / meet en SQLite y retorna el registro creado.
+pub async fn create_event(
+    pool: &SqlitePool,
+    chat_id: i64,
+    description: &str,
+    created_by: &str,
+    timestamp: i64,
+) -> anyhow::Result<EventRecord> {
+    let event: EventRecord = sqlx::query_as(
+        r#"
+        INSERT INTO events (chat_id, description, created_by, created_at)
+        VALUES (?, ?, ?, ?)
+        RETURNING id, chat_id, description, created_by, created_at;
+        "#,
+    )
+    .bind(chat_id)
+    .bind(description)
+    .bind(created_by)
+    .bind(timestamp)
+    .fetch_one(pool)
+    .await
+    .context("Error guardando evento")?;
+
+    Ok(event)
+}
+
+/// Obtiene el último evento registrado para un chat.
+pub async fn get_latest_event(
+    pool: &SqlitePool,
+    chat_id: i64,
+) -> anyhow::Result<Option<EventRecord>> {
+    let event: Option<EventRecord> = sqlx::query_as(
+        r#"
+        SELECT id, chat_id, description, created_by, created_at
+        FROM events
+        WHERE chat_id = ?
+        ORDER BY created_at DESC, id DESC
+        LIMIT 1;
+        "#,
+    )
+    .bind(chat_id)
+    .fetch_optional(pool)
+    .await
+    .context("Error consultando último evento")?;
+
+    Ok(event)
+}
+
+/// Elimina mensajes con antigüedad mayor a `older_than_days` días respecto a `now_ts`.
+pub async fn cleanup_old_messages(
+    pool: &SqlitePool,
+    older_than_days: i64,
+    now_ts: i64,
+) -> anyhow::Result<u64> {
+    let cutoff_ts = now_ts - older_than_days.saturating_mul(86_400);
+
+    let result = sqlx::query("DELETE FROM messages WHERE created_at < ?;")
+        .bind(cutoff_ts)
+        .execute(pool)
+        .await
+        .context("Error limpiando mensajes antiguos")?;
+
+    Ok(result.rows_affected())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn test_tables_and_message_count_increment() {
+        let pool = init_pool("sqlite::memory:").await.expect("pool en memoria");
+
+        record_message(&pool, -1001, 1, "Lobo Paisa", "Qué más pues", 1_000)
+            .await
+            .unwrap();
+        record_message(&pool, -1001, 1, "Lobo Paisa Updated", "Todo bien", 1_010)
+            .await
+            .unwrap();
+        record_message(&pool, -1001, 2, "Zorro Café", "Buenas", 1_020)
+            .await
+            .unwrap();
+        // Otro chat distinto no debe mezclarse
+        record_message(&pool, -9999, 3, "Otro Chat", "Hola", 1_030)
+            .await
+            .unwrap();
+
+        let report = get_activity_report(&pool, -1001, 5).await.unwrap();
+        assert_eq!(report.top_active.len(), 2);
+        assert_eq!(report.top_active[0].user_id, 1);
+        assert_eq!(report.top_active[0].display_name, "Lobo Paisa Updated");
+        assert_eq!(report.top_active[0].message_count, 2);
+        assert_eq!(report.top_active[0].last_seen, 1_010);
+
+        assert_eq!(report.ghosts.len(), 2);
+        assert_eq!(report.ghosts[0].user_id, 2);
+        assert_eq!(report.ghosts[0].message_count, 1);
+
+        let recent = get_recent_messages(&pool, -1001, 10).await.unwrap();
+        assert_eq!(recent.len(), 3);
+        assert_eq!(recent[0].content, "Qué más pues");
+        assert_eq!(recent[1].content, "Todo bien");
+        assert_eq!(recent[2].content, "Buenas");
+
+        pool.close().await;
+    }
+
+    #[tokio::test]
+    async fn test_create_and_get_latest_event() {
+        let pool = init_pool("sqlite::memory:").await.expect("pool en memoria");
+
+        assert!(get_latest_event(&pool, -1001).await.unwrap().is_none());
+
+        let first = create_event(
+            &pool,
+            -1001,
+            "Meet sábado en Parque del Poblado",
+            "Lobo Paisa",
+            1_000,
+        )
+        .await
+        .unwrap();
+        assert_eq!(first.description, "Meet sábado en Parque del Poblado");
+
+        let second = create_event(
+            &pool,
+            -1001,
+            "Meet domingo en Ciudad del Río 3pm",
+            "Zorro Café",
+            2_000,
+        )
+        .await
+        .unwrap();
+
+        let latest = get_latest_event(&pool, -1001)
+            .await
+            .unwrap()
+            .expect("debe existir un evento");
+        assert_eq!(latest.id, second.id);
+        assert_eq!(latest.description, "Meet domingo en Ciudad del Río 3pm");
+        assert_eq!(latest.created_by, "Zorro Café");
+
+        pool.close().await;
+    }
+
+    #[tokio::test]
+    async fn test_cleanup_old_messages() {
+        let pool = init_pool("sqlite::memory:").await.expect("pool en memoria");
+        let now = 10_000_000_i64;
+        let day = 86_400_i64;
+
+        record_message(&pool, -1001, 1, "User", "muy viejo", now - 8 * day)
+            .await
+            .unwrap();
+        record_message(&pool, -1001, 1, "User", "justo pasado", now - 7 * day - 1)
+            .await
+            .unwrap();
+        record_message(&pool, -1001, 1, "User", "reciente 1", now - 6 * day)
+            .await
+            .unwrap();
+        record_message(&pool, -1001, 1, "User", "reciente 2", now)
+            .await
+            .unwrap();
+
+        let deleted = cleanup_old_messages(&pool, 7, now).await.unwrap();
+        assert_eq!(deleted, 2);
+
+        let remaining = get_recent_messages(&pool, -1001, 10).await.unwrap();
+        assert_eq!(remaining.len(), 2);
+        assert_eq!(remaining[0].content, "reciente 1");
+        assert_eq!(remaining[1].content, "reciente 2");
+
+        pool.close().await;
+    }
+}
