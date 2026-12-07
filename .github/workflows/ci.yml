@@ -34,3 +34,27 @@ jobs:
 
       - name: Run unit tests
         run: cargo test
+
+  # Despliegue a Fly.io. Solo corre en push a main y si la variable de repositorio
+  # DEPLOY_ENABLED vale 'true' (así el pipeline no falla antes de configurar Fly).
+  deploy:
+    name: Deploy to Fly.io
+    needs: check
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.DEPLOY_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    environment: production
+    concurrency:
+      group: deploy-production
+      cancel-in-progress: false
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up flyctl
+        uses: superfly/flyctl-actions/setup-flyctl@master
+
+      - name: Deploy
+        run: flyctl deploy --remote-only
+        env:
+          FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
