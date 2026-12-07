@@ -32,6 +32,18 @@ pub struct EventRecord {
     pub created_at: i64,
 }
 
+/// Fursona registrada por su propio dueño desde el chat privado con el bot.
+#[derive(Debug, Clone, FromRow, PartialEq, Eq)]
+pub struct Fursona {
+    pub user_id: i64,
+    /// Username de Telegram en minúsculas, tal como estaba al registrarse.
+    pub username: String,
+    pub description: String,
+    /// Descripción traducida/condensada al inglés para el generador de imágenes.
+    pub description_en: Option<String>,
+    pub updated_at: i64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ActivityReport {
     pub top_active: Vec<MemberStat>,
@@ -130,7 +142,123 @@ pub async fn init_schema(pool: &SqlitePool) -> anyhow::Result<()> {
     .await
     .context("Error creando índice de events")?;
 
+    sqlx::query(
+        r#"
+        CREATE TABLE IF NOT EXISTS fursonas (
+            user_id INTEGER PRIMARY KEY,
+            username TEXT NOT NULL,
+            description TEXT NOT NULL,
+            description_en TEXT,
+            updated_at INTEGER NOT NULL
+        );
+        "#,
+    )
+    .execute(pool)
+    .await
+    .context("Error creando tabla fursonas")?;
+
+    sqlx::query(
+        r#"
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_fursonas_username
+            ON fursonas (username);
+        "#,
+    )
+    .execute(pool)
+    .await
+    .context("Error creando índice de fursonas")?;
+
     Ok(())
+}
+
+/// Crea o reemplaza la fursona de `user_id`. `username` debe venir en minúsculas.
+/// Si otro usuario tenía registrado ese mismo username (p. ej. lo cambió), se le quita
+/// para mantener el username único.
+pub async fn upsert_fursona(
+    pool: &SqlitePool,
+    user_id: i64,
+    username: &str,
+    description: &str,
+    description_en: Option<&str>,
+    timestamp: i64,
+) -> anyhow::Result<()> {
+    let mut tx = pool.begin().await.context("Error iniciando transacción")?;
+
+    sqlx::query("DELETE FROM fursonas WHERE username = ? AND user_id != ?;")
+        .bind(username)
+        .bind(user_id)
+        .execute(&mut *tx)
+        .await
+        .context("Error liberando username de fursona")?;
+
+    sqlx::query(
+        r#"
+        INSERT INTO fursonas (user_id, username, description, description_en, updated_at)
+        VALUES (?, ?, ?, ?, ?)
+        ON CONFLICT(user_id) DO UPDATE SET
+            username = excluded.username,
+            description = excluded.description,
+            description_en = excluded.description_en,
+            updated_at = excluded.updated_at;
+        "#,
+    )
+    .bind(user_id)
+    .bind(username)
+    .bind(description)
+    .bind(description_en)
+    .bind(timestamp)
+    .execute(&mut *tx)
+    .await
+    .context("Error guardando fursona")?;
+
+    tx.commit().await.context("Error confirmando transacción")?;
+    Ok(())
+}
+
+/// Busca la fursona de un usuario por su id de Telegram.
+pub async fn get_fursona_by_user(
+    pool: &SqlitePool,
+    user_id: i64,
+) -> anyhow::Result<Option<Fursona>> {
+    sqlx::query_as(
+        r#"
+        SELECT user_id, username, description, description_en, updated_at
+        FROM fursonas
+        WHERE user_id = ?;
+        "#,
+    )
+    .bind(user_id)
+    .fetch_optional(pool)
+    .await
+    .context("Error consultando fursona por usuario")
+}
+
+/// Busca una fursona por username (sin `@`, sin distinguir mayúsculas).
+pub async fn get_fursona_by_username(
+    pool: &SqlitePool,
+    username: &str,
+) -> anyhow::Result<Option<Fursona>> {
+    sqlx::query_as(
+        r#"
+        SELECT user_id, username, description, description_en, updated_at
+        FROM fursonas
+        WHERE username = ?;
+        "#,
+    )
+    .bind(username.to_ascii_lowercase())
+    .fetch_optional(pool)
+    .await
+    .context("Error consultando fursona por username")
+}
+
+/// Elimina la fursona de un usuario. Retorna `true` si existía.
+pub async fn delete_fursona(pool: &SqlitePool, user_id: i64) -> anyhow::Result<bool> {
+    let result = sqlx::query("DELETE FROM fursonas WHERE user_id = ?;")
+        .bind(user_id)
+        .execute(pool)
+        .await
+        .context("Error eliminando fursona")?;
+
+    Ok(result.rows_affected() > 0)
 }
 
 /// Registra un mensaje de usuario real y actualiza su contador de actividad en una transacción.
@@ -313,6 +441,87 @@ pub async fn cleanup_old_messages(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn test_fursona_upsert_lookup_and_delete() {
+        let pool = init_pool("sqlite::memory:").await.expect("pool en memoria");
+
+        upsert_fursona(
+            &pool,
+            1,
+            "zorro_fan",
+            "zorro naranja",
+            Some("orange fox"),
+            100,
+        )
+        .await
+        .unwrap();
+
+        let by_name = get_fursona_by_username(&pool, "Zorro_Fan")
+            .await
+            .unwrap()
+            .expect("debe encontrarla sin distinguir mayúsculas");
+        assert_eq!(by_name.user_id, 1);
+        assert_eq!(by_name.description_en.as_deref(), Some("orange fox"));
+
+        // Reemplaza la descripción del mismo usuario
+        upsert_fursona(&pool, 1, "zorro_fan", "lobo gris", None, 200)
+            .await
+            .unwrap();
+        let by_user = get_fursona_by_user(&pool, 1).await.unwrap().unwrap();
+        assert_eq!(by_user.description, "lobo gris");
+        assert_eq!(by_user.description_en, None);
+        assert_eq!(by_user.updated_at, 200);
+
+        assert!(get_fursona_by_username(&pool, "otro_user")
+            .await
+            .unwrap()
+            .is_none());
+
+        assert!(delete_fursona(&pool, 1).await.unwrap());
+        assert!(!delete_fursona(&pool, 1).await.unwrap());
+        assert!(get_fursona_by_user(&pool, 1).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn test_fursona_username_change_requires_reregistering() {
+        let pool = init_pool("sqlite::memory:").await.expect("pool en memoria");
+
+        upsert_fursona(&pool, 1, "viejo_user", "zorro", None, 100)
+            .await
+            .unwrap();
+        // El username viejo sigue apuntando al usuario hasta que se vuelva a registrar
+        assert!(get_fursona_by_username(&pool, "nuevo_user")
+            .await
+            .unwrap()
+            .is_none());
+
+        upsert_fursona(&pool, 1, "nuevo_user", "zorro", None, 200)
+            .await
+            .unwrap();
+        assert!(get_fursona_by_username(&pool, "viejo_user")
+            .await
+            .unwrap()
+            .is_none());
+        assert!(get_fursona_by_username(&pool, "nuevo_user")
+            .await
+            .unwrap()
+            .is_some());
+
+        // Otro usuario toma el username: se lo quita al anterior dueño
+        upsert_fursona(&pool, 2, "nuevo_user", "lobo", None, 300)
+            .await
+            .unwrap();
+        assert!(get_fursona_by_user(&pool, 1).await.unwrap().is_none());
+        assert_eq!(
+            get_fursona_by_username(&pool, "nuevo_user")
+                .await
+                .unwrap()
+                .unwrap()
+                .user_id,
+            2
+        );
+    }
 
     #[tokio::test]
     async fn test_tables_and_message_count_increment() {

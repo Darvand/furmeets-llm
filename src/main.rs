@@ -31,6 +31,8 @@ async fn main() -> anyhow::Result<()> {
         .unwrap_or_else(|_| "sqlite:furry_medellin.db?mode=rwc".to_string());
     let groq_api_key = env::var("GROQ_API_KEY").ok();
     let gemini_api_key = env::var("GEMINI_API_KEY").ok();
+    let groq_model = env::var("GROQ_MODEL").ok();
+    let gemini_model = env::var("GEMINI_MODEL").ok();
 
     let spontaneous_every_n = env::var("SPONTANEOUS_EVERY_N_MESSAGES")
         .ok()
@@ -77,7 +79,7 @@ async fn main() -> anyhow::Result<()> {
         }
     });
 
-    let llm = LlmClient::new(groq_api_key, gemini_api_key)?;
+    let llm = LlmClient::new(groq_api_key, gemini_api_key, groq_model, gemini_model)?;
     let http = llm.http_client().clone();
 
     let bot = Bot::from_env();
