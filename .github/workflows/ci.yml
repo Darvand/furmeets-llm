@@ -34,3 +34,106 @@ jobs:
 
       - name: Run unit tests
         run: cargo test
+
+  # Compila el binario release para las dos arquitecturas posibles de la VM de Oracle
+  # (x86_64 = E2.1.Micro, aarch64 = A1.Flex). Se usa Ubuntu 24.04, igual que la VM,
+  # para que la versión de glibc y libssl coincida.
+  build:
+    name: Build (${{ matrix.arch }})
+    needs: check
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install system dependencies
+        run: sudo apt-get update && sudo apt-get install -y pkg-config libssl-dev
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.arch }}
+
+      - name: Build release binary
+        run: cargo build --release --locked
+
+      - name: Upload binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: bot-${{ matrix.arch }}
+          path: target/release/furry-medellin-bot
+          if-no-files-found: error
+          retention-days: 7
+
+  # Despliegue a la VM de Oracle. Solo corre en push a main y si la variable de
+  # repositorio DEPLOY_ENABLED vale 'true' (así el pipeline no falla antes de tener VM).
+  deploy:
+    name: Deploy to Oracle VM
+    needs: build
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.DEPLOY_ENABLED == 'true'
+    runs-on: ubuntu-24.04
+    environment: production
+    concurrency:
+      group: deploy-production
+      cancel-in-progress: false
+
+    steps:
+      - name: Download binaries
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
+      - name: Configure SSH
+        env:
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          DEPLOY_KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
+        run: |
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "$DEPLOY_SSH_KEY" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          printf '%s\n' "$DEPLOY_KNOWN_HOSTS" > ~/.ssh/known_hosts
+
+      - name: Upload binary and restart service
+        env:
+          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+          DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
+        run: |
+          set -euo pipefail
+          SSH_OPTS="-i $HOME/.ssh/deploy_key -o StrictHostKeyChecking=yes -o BatchMode=yes"
+          TARGET="$DEPLOY_USER@$DEPLOY_HOST"
+
+          remote_arch=$(ssh $SSH_OPTS "$TARGET" uname -m)
+          case "$remote_arch" in
+            x86_64)  artifact=bot-x86_64 ;;
+            aarch64) artifact=bot-aarch64 ;;
+            *) echo "Arquitectura no soportada: $remote_arch"; exit 1 ;;
+          esac
+          echo "VM $remote_arch -> $artifact"
+
+          scp $SSH_OPTS "artifacts/$artifact/furry-medellin-bot" "$TARGET:/tmp/furry-medellin-bot.new"
+
+          ssh $SSH_OPTS "$TARGET" 'bash -s' <<'REMOTE'
+          set -euo pipefail
+          sudo install -m 0755 -o root -g root /tmp/furry-medellin-bot.new /opt/furry-bot/furry-medellin-bot
+          rm -f /tmp/furry-medellin-bot.new
+          sudo systemctl restart furry-bot
+          sleep 8
+          if ! systemctl is-active --quiet furry-bot; then
+            echo "El servicio no quedó activo, últimos logs:"
+            sudo journalctl -u furry-bot -n 50 --no-pager
+            exit 1
+          fi
+          echo "furry-bot activo"
+          REMOTE
