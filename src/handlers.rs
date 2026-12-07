@@ -28,6 +28,11 @@ const TELEGRAM_MAX_MESSAGE_CHARS: usize = 4000;
 const TELEGRAM_MAX_CAPTION_CHARS: usize = 1000;
 const MAX_DRAW_PROMPT_CHARS: usize = 500;
 const MAX_MEET_DESC_CHARS: usize = 1000;
+const MAX_FURSONA_DESC_CHARS: usize = 2000;
+const MAX_FURSONA_EN_CHARS: usize = 500;
+const MAX_DRAW_MENTIONS: usize = 3;
+const FURSONA_PUBLIC_NOTICE: &str =
+    "ojo: esta descripcion se usa publicamente en el grupo cuando alguien pida dibujarte con tu @username";
 const MAX_IMAGE_BYTES: usize = 10 * 1024 * 1024;
 
 mod command_def {
@@ -52,6 +57,10 @@ mod command_def {
         Setmeet(String),
         #[command(description = "Genera una imagen gratuita: /dibujar <prompt>")]
         Dibujar(String),
+        #[command(
+            description = "Registra tu fursona (solo por privado con el bot): /fursona <descripción>"
+        )]
+        Fursona(String),
     }
 }
 
@@ -168,6 +177,9 @@ pub async fn handle_command(
         Command::Dibujar(prompt) => {
             handle_dibujar(&bot, &msg, &state, &prompt).await?;
         }
+        Command::Fursona(description) => {
+            handle_fursona(&bot, &msg, &state, &description).await?;
+        }
     }
 
     Ok(())
@@ -206,7 +218,7 @@ pub async fn handle_message(bot: Bot, msg: Message, state: Arc<AppState>) -> Res
         if !state.cooldown.try_acquire().await {
             bot.send_message(
                 msg.chat.id,
-                "Aguanta un pelito pues, parce, que me están poniendo a correr mucho. Dame unos segundos.",
+                "bro calma que me tienen corriendo mucho, dame unos segundos",
             )
             .reply_to(msg.id)
             .await?;
@@ -326,7 +338,7 @@ async fn handle_resumen(bot: &Bot, msg: &Message, state: &AppState) -> ResponseR
     if messages.is_empty() {
         bot.send_message(
             msg.chat.id,
-            "Todavía no hay mensajes guardados en este chat para resumir, parce.",
+            "todavia no hay mensajes guardados en este chat para resumir lol",
         )
         .reply_to(msg.id)
         .await?;
@@ -336,7 +348,7 @@ async fn handle_resumen(bot: &Bot, msg: &Message, state: &AppState) -> ResponseR
     if !state.cooldown.try_acquire().await {
         bot.send_message(
             msg.chat.id,
-            "Suave pues, apenas terminé de echar chisme. Espera unos segundos para otro /resumen.",
+            "chill, apenas termine de resumir. espera unos segundos para otro /resumen",
         )
         .reply_to(msg.id)
         .await?;
@@ -398,7 +410,7 @@ async fn handle_actividad(bot: &Bot, msg: &Message, state: &AppState) -> Respons
     if !state.cooldown.try_acquire().await {
         bot.send_message(
             msg.chat.id,
-            "Aguanta unos segundos antes de volver a boletear a la manada.",
+            "espera unos segundos antes de volver a roastear a la manada",
         )
         .reply_to(msg.id)
         .await?;
@@ -428,7 +440,7 @@ async fn handle_actividad(bot: &Bot, msg: &Message, state: &AppState) -> Respons
     }
 
     let prompt = format!(
-        "Con estos datos reales del grupo, bolétealos con humor paisa y cariño (tanto a los que no sueltan el teclado como a los fantasmas):\n\n{stats_text}"
+        "Con estos datos reales del grupo, bolétealos con humor de internet y cariño (tanto a los que no sueltan el teclado como a los fantasmas):\n\n{stats_text}"
     );
 
     match state.llm.generate_reply(&prompt).await {
@@ -465,7 +477,7 @@ async fn handle_meet(bot: &Bot, msg: &Message, state: &AppState) -> ResponseResu
         Ok(None) => {
             bot.send_message(
                 msg.chat.id,
-                "Todavía no hay ninguna meet agendada, parce. Pueden crear una con /setmeet <descripción>.",
+                "todavia no hay ninguna meet agendada. pueden crear una con /setmeet <descripcion>",
             )
             .reply_to(msg.id)
             .await?;
@@ -500,7 +512,7 @@ async fn handle_setmeet(
     if description.chars().count() > MAX_MEET_DESC_CHARS {
         bot.send_message(
             msg.chat.id,
-            "Eso parece una novela, parce. Resume la descripción a máximo 1000 caracteres.",
+            "bro eso parece una novela, resumelo a maximo 1000 caracteres",
         )
         .reply_to(msg.id)
         .await?;
@@ -548,7 +560,7 @@ async fn handle_dibujar(
     if prompt.is_empty() {
         bot.send_message(
             msg.chat.id,
-            "Dime qué quieres que dibuje pues. Ejemplo: /dibujar zorro tomando tinto en Medellín",
+            "dime que quieres que dibuje. ejemplo: /dibujar zorro tomando cafe en Medellin",
         )
         .reply_to(msg.id)
         .await?;
@@ -558,10 +570,74 @@ async fn handle_dibujar(
     if prompt.chars().count() > MAX_DRAW_PROMPT_CHARS {
         bot.send_message(
             msg.chat.id,
-            "Ese prompt está muy largo, parce. Máximo 500 caracteres.",
+            "ese prompt esta muy largo bro, maximo 500 caracteres",
         )
         .reply_to(msg.id)
         .await?;
+        return Ok(());
+    }
+
+    // Menciones @username: cada una debe tener fursona registrada, si no, no se dibuja
+    // (y no se gasta el cooldown).
+    let bot_username = state.bot_username.to_ascii_lowercase();
+    let mentions: Vec<Mention> = find_mentions(prompt)
+        .into_iter()
+        .filter(|m| m.username != bot_username)
+        .collect();
+
+    let mut unique: Vec<&Mention> = Vec::new();
+    for m in &mentions {
+        if !unique.iter().any(|u| u.username == m.username) {
+            unique.push(m);
+        }
+    }
+
+    if unique.len() > MAX_DRAW_MENTIONS {
+        bot.send_message(
+            msg.chat.id,
+            format!("maximo {MAX_DRAW_MENTIONS} furros por dibujo bro"),
+        )
+        .reply_to(msg.id)
+        .await?;
+        return Ok(());
+    }
+
+    let mut descriptions: HashMap<String, String> = HashMap::new();
+    let mut missing: Vec<String> = Vec::new();
+    for m in &unique {
+        match db::get_fursona_by_username(&state.db, &m.username).await {
+            Ok(Some(f)) => {
+                // Si no hubo traducción, se usa el original recortado para no inflar la URL.
+                let desc = f
+                    .description_en
+                    .unwrap_or_else(|| truncate_text(&f.description, MAX_FURSONA_EN_CHARS));
+                descriptions.insert(m.username.clone(), desc);
+            }
+            Ok(None) => missing.push(format!("@{}", m.original)),
+            Err(err) => {
+                error!(error = %err, "Error consultando fursona en /dibujar");
+                bot.send_message(msg.chat.id, "uy fallo la base de datos, intenta de nuevo")
+                    .reply_to(msg.id)
+                    .await?;
+                return Ok(());
+            }
+        }
+    }
+
+    if !missing.is_empty() {
+        let names = missing.join(" ");
+        let text = if missing.len() == 1 {
+            format!(
+                "no puedo dibujar a {names} porque todavia no tiene su fursona registrada. {names} escribele al bot en privado (https://t.me/{}) con /fursona <descripcion> y despues vuelve a pedir el dibujo",
+                state.bot_username
+            )
+        } else {
+            format!(
+                "no puedo dibujar a {names} porque todavia no tienen su fursona registrada. {names} escribanle al bot en privado (https://t.me/{}) con /fursona <descripcion> y despues vuelvan a pedir el dibujo",
+                state.bot_username
+            )
+        };
+        bot.send_message(msg.chat.id, text).reply_to(msg.id).await?;
         return Ok(());
     }
 
@@ -575,7 +651,8 @@ async fn handle_dibujar(
         return Ok(());
     }
 
-    let encoded = encode_uri_component(prompt);
+    let expanded = expand_mentions(prompt, &mentions, &descriptions);
+    let encoded = encode_uri_component(&build_draw_prompt(prompt, &expanded));
     let url = format!("https://image.pollinations.ai/prompt/{encoded}");
 
     let response = match state.http.get(&url).send().await {
@@ -648,13 +725,275 @@ async fn handle_dibujar(
 
     let photo = InputFile::memory(bytes).file_name("dibujo.jpg");
     let caption = truncate_text(
-        &format!("Aquí tienes pues: {prompt}"),
+        &format!("aqui tienes: {prompt}"),
         TELEGRAM_MAX_CAPTION_CHARS,
     );
     bot.send_photo(msg.chat.id, photo)
         .caption(caption)
         .reply_to(msg.id)
         .await?;
+
+    Ok(())
+}
+
+/// Palabras que indican que el usuario pidió un estilo específico.
+const STYLE_KEYWORDS: &[&str] = &[
+    "estilo",
+    "style",
+    "realista",
+    "realistic",
+    "foto",
+    "photo",
+    "anime",
+    "manga",
+    "pixel",
+    "3d",
+    "render",
+    "oleo",
+    "óleo",
+    "acuarela",
+    "watercolor",
+    "cartoon",
+    "caricatura",
+    "disney",
+    "ghibli",
+    "comic",
+    "cómic",
+    "sketch",
+    "boceto",
+    "lineart",
+    "vector",
+    "cyberpunk",
+    "pintura",
+    "painting",
+    "chibi",
+    "minimalista",
+];
+
+fn has_explicit_style(prompt: &str) -> bool {
+    let lower = prompt.to_lowercase();
+    STYLE_KEYWORDS.iter().any(|kw| lower.contains(kw))
+}
+
+/// Envuelve la petición del usuario: siempre furry (antropomórfico) y, salvo que
+/// pida un estilo concreto, con look de dibujo indie hecho en tableta por un novato.
+/// El texto va en inglés porque los modelos de imagen lo siguen mejor.
+///
+/// `user_prompt` es lo que escribió el usuario (se usa para detectar estilo) y
+/// `expanded_prompt` es el mismo texto con los `@username` ya sustituidos por la
+/// descripción de su fursona.
+fn build_draw_prompt(user_prompt: &str, expanded_prompt: &str) -> String {
+    const SUBJECT: &str = "furry art, anthropomorphic animal character (fursona)";
+    const DEFAULT_STYLE: &str = "indie amateur digital drawing made on a drawing tablet, \
+        beginner artist style, hand-drawn look, slightly wobbly lineart, flat colors, \
+        simple shading, visible brush strokes, not photorealistic, not 3d";
+
+    if has_explicit_style(user_prompt) {
+        format!("{SUBJECT}, {expanded_prompt}")
+    } else {
+        format!("{SUBJECT}, {expanded_prompt}, {DEFAULT_STYLE}")
+    }
+}
+
+/// Mención `@username` encontrada en un texto.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Mention {
+    /// Posición en bytes del `@`.
+    start: usize,
+    /// Posición en bytes justo después del último carácter del username.
+    end: usize,
+    /// Username en minúsculas, sin `@`.
+    username: String,
+    /// Username tal como lo escribió el usuario, sin `@`.
+    original: String,
+}
+
+/// Encuentra menciones `@username` válidas de Telegram (5 a 32 caracteres: letras,
+/// números y `_`). Ignora cosas como emails (`a@gmail.com`).
+fn find_mentions(text: &str) -> Vec<Mention> {
+    let bytes = text.as_bytes();
+    let is_word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let mut out = Vec::new();
+    let mut i = 0;
+
+    while i < bytes.len() {
+        if bytes[i] != b'@' {
+            i += 1;
+            continue;
+        }
+
+        let start = i + 1;
+        let mut end = start;
+        while end < bytes.len() && is_word(bytes[end]) {
+            end += 1;
+        }
+
+        let preceded_by_word = i > 0 && is_word(bytes[i - 1]);
+        if !preceded_by_word && (5..=32).contains(&(end - start)) {
+            let original = &text[start..end];
+            out.push(Mention {
+                start: i,
+                end,
+                username: original.to_ascii_lowercase(),
+                original: original.to_string(),
+            });
+        }
+        i = end.max(i + 1);
+    }
+
+    out
+}
+
+/// Sustituye cada mención por `(descripción)` si hay una descripción para ese username;
+/// las demás se dejan tal cual.
+fn expand_mentions(
+    text: &str,
+    mentions: &[Mention],
+    descriptions: &HashMap<String, String>,
+) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut last = 0;
+
+    for m in mentions {
+        if let Some(desc) = descriptions.get(&m.username) {
+            out.push_str(&text[last..m.start]);
+            let _ = write!(out, "({desc})");
+            last = m.end;
+        }
+    }
+    out.push_str(&text[last..]);
+    out
+}
+
+/// Limpia texto escrito por usuarios: quita caracteres de control y colapsa espacios y saltos de línea.
+fn sanitize_single_line(input: &str) -> String {
+    input
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Maneja `/fursona`: registro de la fursona propia, solo por chat privado con el bot.
+async fn handle_fursona(
+    bot: &Bot,
+    msg: &Message,
+    state: &AppState,
+    raw_description: &str,
+) -> ResponseResult<()> {
+    if !msg.chat.is_private() {
+        bot.send_message(
+            msg.chat.id,
+            format!(
+                "eso se hace por privado bro, escribele al bot aqui https://t.me/{} y mandale /fursona <descripcion>",
+                state.bot_username
+            ),
+        )
+        .reply_to(msg.id)
+        .await?;
+        return Ok(());
+    }
+
+    let Some(user) = msg.from.as_ref() else {
+        return Ok(());
+    };
+    let user_id = i64::try_from(user.id.0).unwrap_or(i64::MAX);
+    let arg = raw_description.trim();
+
+    if arg.is_empty() {
+        let text = match db::get_fursona_by_user(&state.db, user_id).await {
+            Ok(Some(f)) => format!(
+                "tu fursona actual (@{}): {}\n\npara cambiarla: /fursona <nueva descripcion>\npara borrarla: /fursona borrar\n\n{FURSONA_PUBLIC_NOTICE}",
+                f.username, f.description
+            ),
+            Ok(None) => format!(
+                "todavia no tienes fursona registrada. mandame /fursona <descripcion>, ejemplo: /fursona zorro naranja con ojos verdes y bufanda azul\n\n{FURSONA_PUBLIC_NOTICE}"
+            ),
+            Err(err) => {
+                error!(error = %err, "Error consultando fursona en /fursona");
+                "uy fallo la base de datos, intenta de nuevo".to_string()
+            }
+        };
+        bot.send_message(msg.chat.id, text).await?;
+        return Ok(());
+    }
+
+    if arg.eq_ignore_ascii_case("borrar") {
+        let text = match db::delete_fursona(&state.db, user_id).await {
+            Ok(true) => "listo, borre tu fursona",
+            Ok(false) => "no tenias ninguna fursona registrada",
+            Err(err) => {
+                error!(error = %err, "Error borrando fursona");
+                "uy fallo la base de datos, intenta de nuevo"
+            }
+        };
+        bot.send_message(msg.chat.id, text).await?;
+        return Ok(());
+    }
+
+    let Some(username) = user.username.as_deref().filter(|u| !u.is_empty()) else {
+        bot.send_message(
+            msg.chat.id,
+            "necesitas tener un @username en Telegram para registrar tu fursona (ajustes > nombre de usuario). ponlo y vuelve a mandar /fursona <descripcion>",
+        )
+        .await?;
+        return Ok(());
+    };
+    let username = username.to_ascii_lowercase();
+
+    let description = sanitize_single_line(arg);
+    if description.chars().count() > MAX_FURSONA_DESC_CHARS {
+        bot.send_message(
+            msg.chat.id,
+            format!("muy larga bro, maximo {MAX_FURSONA_DESC_CHARS} caracteres"),
+        )
+        .await?;
+        return Ok(());
+    }
+
+    // Traducción a inglés para el generador de imágenes. Si falla, se usa la original al dibujar.
+    let description_en = match state.llm.translate_fursona_to_english(&description).await {
+        Ok(text) => {
+            let clean = sanitize_single_line(&text);
+            if clean.is_empty() {
+                None
+            } else {
+                Some(truncate_text(&clean, MAX_FURSONA_EN_CHARS))
+            }
+        }
+        Err(err) => {
+            warn!(error = %err, "No se pudo traducir la fursona, se guardará solo el original");
+            None
+        }
+    };
+
+    match db::upsert_fursona(
+        &state.db,
+        user_id,
+        &username,
+        &description,
+        description_en.as_deref(),
+        Utc::now().timestamp(),
+    )
+    .await
+    {
+        Ok(()) => {
+            bot.send_message(
+                msg.chat.id,
+                format!(
+                    "listo, fursona guardada para @{username}: {description}\n\n{FURSONA_PUBLIC_NOTICE}\n\nsi cambias tu @username en Telegram tienes que volver a mandar /fursona <descripcion>"
+                ),
+            )
+            .await?;
+        }
+        Err(err) => {
+            error!(error = %err, "Error guardando fursona");
+            bot.send_message(msg.chat.id, "uy fallo el guardado, intenta de nuevo")
+                .await?;
+        }
+    }
 
     Ok(())
 }
@@ -813,7 +1152,7 @@ pub fn should_trigger_spontaneous(count: usize, every_n: usize, roll: f64) -> bo
 
 pub fn format_meet_announcement(event: &EventRecord) -> String {
     format!(
-        "¡Atención manada de Medellín! Se viene parche bueno:\n\n{}\n\nOrganiza/anunció: {} — ¡Vayan alistando las paticas pues!",
+        "atencion manada de Medellin, se viene meet:\n\n{}\n\nOrganiza/anuncio: {} - vayan alistando las paticas",
         event.description, event.created_by
     )
 }
@@ -925,5 +1264,53 @@ mod tests {
         );
         assert_eq!(truncate_text("áéíóú", 4), "á...");
         assert_eq!(truncate_text("hola", 10), "hola");
+    }
+
+    #[test]
+    fn test_find_mentions() {
+        let ms = find_mentions("dibuja a @Zorro_Fan y a @lobo_gris, no a a@gmail.com ni @abc");
+        let names: Vec<&str> = ms.iter().map(|m| m.username.as_str()).collect();
+        assert_eq!(names, vec!["zorro_fan", "lobo_gris"]);
+        assert_eq!(ms[0].original, "Zorro_Fan");
+        assert_eq!(
+            &"dibuja a @Zorro_Fan y"[ms[0].start..ms[0].end],
+            "@Zorro_Fan"
+        );
+    }
+
+    #[test]
+    fn test_expand_mentions() {
+        let text = "@zorro_fan tomando cafe con @lobo_gris y @sin_registro";
+        let ms = find_mentions(text);
+        let mut descs = HashMap::new();
+        descs.insert("zorro_fan".to_string(), "orange fox".to_string());
+        descs.insert("lobo_gris".to_string(), "gray wolf".to_string());
+
+        assert_eq!(
+            expand_mentions(text, &ms, &descs),
+            "(orange fox) tomando cafe con (gray wolf) y @sin_registro"
+        );
+    }
+
+    #[test]
+    fn test_build_draw_prompt_style() {
+        let default = build_draw_prompt("zorro", "zorro");
+        assert!(default.starts_with("furry art"));
+        assert!(default.contains("drawing tablet"));
+
+        // El estilo se detecta sobre lo que escribió el usuario, no sobre la descripción expandida
+        let expanded_only = build_draw_prompt("@zorro_fan", "(fox, 3d render)");
+        assert!(expanded_only.contains("drawing tablet"));
+
+        let styled = build_draw_prompt("zorro estilo anime", "zorro estilo anime");
+        assert!(!styled.contains("drawing tablet"));
+    }
+
+    #[test]
+    fn test_sanitize_single_line() {
+        assert_eq!(
+            sanitize_single_line("  zorro\n\tnaranja   azul "),
+            "zorro naranja azul"
+        );
     }
 }
