@@ -1,0 +1,27 @@
+app = "furry-medellin-bot"
+primary_region = "gru"
+
+[build]
+
+# Sin [http_service]: el bot usa long polling y no recibe tráfico entrante,
+# así que Fly no apaga la máquina por inactividad.
+
+[env]
+  DATABASE_URL = "sqlite:/data/furry_medellin.db?mode=rwc"
+  RUST_LOG = "info"
+
+[[mounts]]
+  source = "bot_data"
+  destination = "/data"
+  initial_size = "1gb"
+
+[deploy]
+  # Una sola máquina con volumen: reemplazo directo (dos pollings a la vez se estorban).
+  strategy = "immediate"
+
+[[restart]]
+  policy = "always"
+
+[[vm]]
+  size = "shared-cpu-1x"
+  memory = "256mb"
