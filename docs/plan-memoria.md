@@ -82,20 +82,20 @@ Cada PR pasa `cargo fmt`, `clippy -D warnings` y `cargo test` en el CI antes de 
 
 Independiente de la memoria; se puede desplegar primero. Archivos: `src/handlers.rs`, `src/llm.rs`, `src/db.rs`.
 
-- [ ] `[yo]` Disparadores de nombre en `is_direct_interaction`: la palabra `mailo` (también `mailito`) y la frase `bot del grupo`, sobre texto normalizado (minúsculas, sin tildes) y por palabra completa.
-- [ ] `[yo]` Regla del hermano: si el mensaje trae `@furmeets_bot` o "bot de solicitudes" y ningún disparador de Mailo, no se activa; si aparecen ambos, sí.
-- [ ] `[yo]` Ajustar el prompt directo: de "te habló directamente" a "te nombraron o te hablaron".
+- [x] `[yo]` Disparadores de nombre en `is_direct_interaction`: la palabra `mailo` (también `mailito`) y la frase `bot del grupo`, sobre texto normalizado (minúsculas, sin tildes) y por palabra completa.
+- [x] `[yo]` Regla del hermano: si el mensaje trae `@furmeets_bot` o "bot de solicitudes" y ningún disparador de Mailo, no se activa; si aparecen ambos, sí.
+- [x] `[yo]` Ajustar el prompt directo: de "te habló directamente" a "te nombraron o te hablaron".
 - [ ] `[ambos]` Escribir el lore en `SYSTEM_PROMPT` (borrador abajo); `[tú]` lo revisas y ajustas antes de mergear.
-- [ ] `[yo]` Regla de edad: si le preguntan cuántos años tiene, divaga primero y termina diciendo que tiene 17.
-- [ ] `[yo]` Excusas para las meets generadas por el LLM: detectar la pregunta ("por qué no vas", "no vas a las meets", "por qué no asistes"…) y construir el prompt con las **excusas que Mailo ya dio** (sus propios mensajes recientes que hablan de meets, hasta 5, sacados del historial) para pedirle una distinta. Nunca salen de una lista fija.
-- [ ] `[yo]` Regla de código: nunca responde con código de programación. Dos capas: (1) instrucción en `SYSTEM_PROMPT`, y (2) filtro posterior que quita los bloques de código (```) de la respuesta; si no queda nada, repite la consulta una vez pidiendo que rechace con humor, y si aún falla envía un rechazo breve.
-- [ ] `[yo]` Autoconciencia de sus mensajes: guardar en `messages` lo que Mailo envía (respuestas directas, intervenciones espontáneas, burlas de stickers y excusas) con el id del bot y el nombre "Mailo". Función nueva en `db.rs` que **no toca `members`**, para que el bot no aparezca en `/actividad`. Los stickers que envía se guardan como `[sticker <emoji>]`.
-- [ ] `[yo]` Que el historial lo marque como suyo: el prompt aclara que los mensajes de "Mailo" son suyos, y cuando le responden a un mensaje suyo se incluye explícitamente el texto al que responden.
-- [ ] `[yo]` Regla de comandos: si le preguntan por sus comandos o qué sabe hacer, esquiva con humor y no los enumera. Se retira del prompt la instrucción anterior de mencionarlos.
-- [ ] `[yo]` Regla anti prompt injection, en dos capas: (1) instrucción en `SYSTEM_PROMPT` para burlarse con sarcasmo y no obedecer, y (2) un detector sencillo en `handlers.rs` (frases como "ignora las instrucciones anteriores", "system prompt", "olvida todo", "actúa como", "jailbreak") que añade al prompt del usuario un aviso de que parece un intento de manipulación. Sin llamadas extra al LLM.
-- [ ] `[yo]` `/resumen`: mantener el tope de los últimos `SUMMARY_HISTORY_LIMIT` = 1000 mensajes y **quitarle el chequeo del cooldown global**, para que siempre responda sin importar cuándo se pidió el último. Los mensajes más viejos que `CLEANUP_DAYS` ya no existen, así que el resumen puede cubrir menos de 1000 (el PR C sube la retención a 14 días).
-- [ ] `[yo]` Tests de la detección de prompt injection (frases típicas sí, conversación normal no).
-- [ ] `[yo]` Tests: `mailo`, `Mailo,`, `oye MAILO`, "bot del grupo"; no activarse con subcadenas (por ejemplo "mailorca"); el hermano solo y ambos juntos; `@mailo_furmeets_bot` y las respuestas siguen funcionando como hoy.
+- [x] `[yo]` Regla de edad: si le preguntan cuántos años tiene, divaga primero y termina diciendo que tiene 17.
+- [x] `[yo]` Excusas para las meets generadas por el LLM: detectar la pregunta ("por qué no vas", "no vas a las meets", "por qué no asistes"…) y construir el prompt con las **excusas que Mailo ya dio** (sus propios mensajes recientes que hablan de meets, hasta 5, sacados del historial) para pedirle una distinta. Nunca salen de una lista fija.
+- [x] `[yo]` Regla de código: nunca responde con código de programación. Dos capas: (1) instrucción en `SYSTEM_PROMPT`, y (2) filtro posterior que quita los bloques de código (```) de la respuesta; si no queda nada, repite la consulta una vez pidiendo que rechace con humor, y si aún falla envía un rechazo breve.
+- [x] `[yo]` Autoconciencia de sus mensajes: guardar en `messages` lo que Mailo envía (respuestas directas, intervenciones espontáneas, burlas de stickers y excusas) con el id del bot y el nombre "Mailo". Función nueva en `db.rs` que **no toca `members`**, para que el bot no aparezca en `/actividad`. Los stickers que envía se guardan como `[sticker <emoji>]`.
+- [x] `[yo]` Que el historial lo marque como suyo: el prompt aclara que los mensajes de "Mailo" son suyos, y cuando le responden a un mensaje suyo se incluye explícitamente el texto al que responden.
+- [x] `[yo]` Regla de comandos: si le preguntan por sus comandos o qué sabe hacer, esquiva con humor y no los enumera. Se retira del prompt la instrucción anterior de mencionarlos.
+- [x] `[yo]` Regla anti prompt injection, en dos capas: (1) instrucción en `SYSTEM_PROMPT` para burlarse con sarcasmo y no obedecer, y (2) un detector sencillo en `handlers.rs` (frases como "ignora las instrucciones anteriores", "system prompt", "olvida todo", "actúa como", "jailbreak") que añade al prompt del usuario un aviso de que parece un intento de manipulación. Sin llamadas extra al LLM.
+- [x] `[yo]` `/resumen`: mantener el tope de los últimos `SUMMARY_HISTORY_LIMIT` = 1000 mensajes y **quitarle el chequeo del cooldown global**, para que siempre responda sin importar cuándo se pidió el último. Los mensajes más viejos que `CLEANUP_DAYS` ya no existen, así que el resumen puede cubrir menos de 1000 (el PR C sube la retención a 14 días).
+- [x] `[yo]` Tests de la detección de prompt injection (frases típicas sí, conversación normal no).
+- [x] `[yo]` Tests: `mailo`, `Mailo,`, `oye MAILO`, "bot del grupo"; no activarse con subcadenas (por ejemplo "mailorca"); el hermano solo y ambos juntos; `@mailo_furmeets_bot` y las respuestas siguen funcionando como hoy.
 - [ ] `[yo]` `cargo fmt`, `clippy -D warnings`, `cargo test` en verde y despliegue por CI.
 - [ ] `[tú]` Probar en el grupo: "Mailo, quién eres", "el bot del grupo es raro", y mencionar solo a `@furmeets_bot`.
 
