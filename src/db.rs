@@ -309,6 +309,60 @@ pub async fn record_message(
     Ok(())
 }
 
+/// Guarda un mensaje enviado por el propio bot en el historial. A diferencia de
+/// `record_message`, **no toca `members`**, para que el bot no aparezca en `/actividad`.
+pub async fn record_bot_message(
+    pool: &SqlitePool,
+    chat_id: i64,
+    bot_id: i64,
+    display_name: &str,
+    content: &str,
+    timestamp: i64,
+) -> anyhow::Result<()> {
+    sqlx::query(
+        r#"
+        INSERT INTO messages (chat_id, user_id, display_name, content, created_at)
+        VALUES (?, ?, ?, ?, ?);
+        "#,
+    )
+    .bind(chat_id)
+    .bind(bot_id)
+    .bind(display_name)
+    .bind(content)
+    .bind(timestamp)
+    .execute(pool)
+    .await
+    .context("Error guardando mensaje del bot")?;
+
+    Ok(())
+}
+
+/// Mensajes del bot que contienen `needle` (sin distinguir mayúsculas), del más reciente al más viejo.
+pub async fn get_bot_messages_containing(
+    pool: &SqlitePool,
+    chat_id: i64,
+    bot_id: i64,
+    needle: &str,
+    limit: i64,
+) -> anyhow::Result<Vec<String>> {
+    sqlx::query_scalar(
+        r#"
+        SELECT content
+        FROM messages
+        WHERE chat_id = ? AND user_id = ? AND instr(lower(content), ?) > 0
+        ORDER BY created_at DESC, id DESC
+        LIMIT ?;
+        "#,
+    )
+    .bind(chat_id)
+    .bind(bot_id)
+    .bind(needle.to_lowercase())
+    .bind(limit)
+    .fetch_all(pool)
+    .await
+    .context("Error consultando mensajes del bot")
+}
+
 /// Recupera los últimos `limit` mensajes del chat ordenados cronológicamente (del más viejo al más nuevo).
 pub async fn get_recent_messages(
     pool: &SqlitePool,
@@ -557,6 +611,66 @@ mod tests {
         assert_eq!(recent[0].content, "Qué más pues");
         assert_eq!(recent[1].content, "Todo bien");
         assert_eq!(recent[2].content, "Buenas");
+
+        pool.close().await;
+    }
+
+    #[tokio::test]
+    async fn test_bot_messages_do_not_touch_members() {
+        let pool = init_pool("sqlite::memory:").await.expect("pool en memoria");
+        let bot_id = 999;
+
+        record_message(&pool, -1001, 1, "Lobo", "por que no vas a las meets", 1_000)
+            .await
+            .unwrap();
+        record_bot_message(&pool, -1001, bot_id, "Mailo", "mi mama no me deja", 1_001)
+            .await
+            .unwrap();
+        record_bot_message(
+            &pool,
+            -1001,
+            bot_id,
+            "Mailo",
+            "tengo que ver mi serie",
+            1_002,
+        )
+        .await
+        .unwrap();
+        record_bot_message(
+            &pool,
+            -1001,
+            bot_id,
+            "Mailo",
+            "las MEETS me dan sueno",
+            1_003,
+        )
+        .await
+        .unwrap();
+        record_bot_message(&pool, -9999, bot_id, "Mailo", "meet en otro chat", 1_004)
+            .await
+            .unwrap();
+
+        // El bot no aparece en la actividad
+        let report = get_activity_report(&pool, -1001, 5).await.unwrap();
+        assert_eq!(report.top_active.len(), 1);
+        assert_eq!(report.top_active[0].user_id, 1);
+
+        // Pero sí en el historial
+        let recent = get_recent_messages(&pool, -1001, 10).await.unwrap();
+        assert_eq!(recent.len(), 4);
+        assert_eq!(recent[1].user_id, bot_id);
+        assert_eq!(recent[1].display_name, "Mailo");
+
+        // Solo sus propios mensajes sobre meets, del más nuevo al más viejo y de ese chat
+        let about_meets = get_bot_messages_containing(&pool, -1001, bot_id, "meet", 5)
+            .await
+            .unwrap();
+        assert_eq!(about_meets, vec!["las MEETS me dan sueno".to_string()]);
+
+        let limited = get_bot_messages_containing(&pool, -1001, bot_id, "mi", 1)
+            .await
+            .unwrap();
+        assert_eq!(limited.len(), 1);
 
         pool.close().await;
     }
