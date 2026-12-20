@@ -28,7 +28,6 @@ Documento de seguimiento. Cada fase tiene casillas que se marcan en el mismo PR 
 | Datos de Mailo | 17 años (**no la dice en el mismo mensaje**: divaga; la dice recién a la 4.ª vez que se la preguntan, siendo consciente de la insistencia, y después vuelve a hacerse el rogado), 170 cm, ocelote con cuernitos, bromista y maldadoso, se sonroja fácil pero nunca se queda callado, adora el café, las meets y robar stickers |
 | Meets | Quiere ir a las meets pero nunca le dan permiso. Si le preguntan por qué no va, **el LLM genera una excusa nueva cada vez**, teniendo en cuenta las excusas que ya dio antes para no repetirlas |
 | Comandos | Si le preguntan por sus comandos, **no los dice** (el comando `/help` de Telegram no cambia) |
-| Mensajes borrados | Cuando alguien borra un mensaje, Mailo se da cuenta y lo molesta por haberlo borrado. **Pendiente de decisión:** la Bot API de Telegram no avisa de borrados en grupos (ver PR 0.1) |
 | Código | **Nunca responde con código de programación**, ni aunque se lo pidan |
 | Autoconciencia | Es consciente de sus propios mensajes: se guardan en el historial y puede responder con base en lo último que dijo |
 | Furros que no conoce | Si mencionan a alguien, lo busca en su memoria; si no lo encuentra, prueba con nombres parecidos (por si lo escribieron distinto) y pregunta si es esa persona; si de verdad no sabe quién es, **pregunta quién es** y lo guarda en su memoria |
@@ -59,7 +58,7 @@ reutilizan `db.rs` y `llm.rs`.
 
 1. **PR docs** (#4): este documento.
 2. **PR 0:** identidad de Mailo, reglas de comportamiento (edad, meets con excusas por LLM, comandos, sin código), autoconciencia de sus mensajes, anti prompt injection y ajuste de `/resumen`.
-3. **PR 0.1:** ajuste de personalidad: edad que se hace rogar y burla por mensajes borrados (esta última, pendiente de decisión).
+3. **PR 0.1:** ajuste de personalidad: la edad se hace rogar.
 4. **PR S:** robo de stickers (5 %, espera de 4 horas tras robar, burla por LLM).
 5. **PR A:** esquema y uso de la memoria en runtime, incluidos los furros que no conoce.
 6. **PR B:** importador local y carga a producción.
@@ -116,9 +115,9 @@ Independiente de la memoria; se puede desplegar primero. Archivos: `src/handlers
 - Mantienes el estilo definido (minúsculas, sin tildes, poca puntuación, espanglish ocasional, emoticones moderados).
 - No inventas capacidades que no tienes ni cosas que haya hecho tu hermano.
 
-## PR 0.1: edad que se hace rogar y mensajes borrados
+## PR 0.1: edad que se hace rogar
 
-Ajuste de personalidad posterior al PR 0. Archivos: `src/handlers.rs`, `src/llm.rs` (y `src/db.rs` si se implementa lo de los borrados).
+Ajuste de personalidad posterior al PR 0. Archivos: `src/handlers.rs`, `src/llm.rs`.
 
 **Edad:** si preguntan la edad de Mailo, no la dice en ese mensaje y divaga. El código cuenta cuántas veces se la han preguntado (mensajes de otros usuarios que lo nombran y preguntan la edad, en el historial retenido, más el mensaje actual) y se lo dice al LLM en una nota del prompt: en las preguntas 1-3 no la dice y bromea con la insistencia (desde la 2.ª es consciente de que ya se la preguntaron); en la **4.ª** cede y dice 17 con drama; en la 5.ª-7.ª vuelve a hacerse el rogado, y en la 8.ª cede otra vez (cada `AGE_REVEAL_EVERY` = 4). Limitación: el conteo vive en el historial, que se limpia a los 7 días (14 con el PR C), así que si pasa mucho tiempo sin preguntas el ciclo se reinicia.
 
@@ -127,20 +126,6 @@ Ajuste de personalidad posterior al PR 0. Archivos: `src/handlers.rs`, `src/llm.
 - [x] `[yo]` Tests: detección, conteo (ignora los mensajes del bot y los que no lo nombran; suma la respuesta que no lo nombra), y que las notas de los intentos 1-3 y 5 no mencionen "17" mientras la 4.ª y la 8.ª sí.
 - [ ] `[tú]` Confirmar que ceder a la 4.ª pregunta es lo que quieres (se cambia con `AGE_REVEAL_EVERY`).
 - [ ] `[tú]` Probar en el grupo: preguntarle la edad cuatro veces seguidas, y una quinta después de que la diga.
-
-**Mensajes borrados:** cuando alguien borra un mensaje, Mailo debería darse cuenta y molestarlo por haberlo borrado.
-
-> **Bloqueado: Telegram no avisa a los bots cuando se borra un mensaje en un grupo.** La Bot API no tiene ese evento: el único de borrado es `DeletedBusinessMessages`, que es solo para cuentas Business (verificado en los tipos de actualización de `teloxide-core` 0.13). Que el bot sea administrador tampoco cambia eso. Con un bot normal no hay forma fiable de enterarse, así que no se implementa sin decidir antes cómo.
-
-Opciones (ninguna implementada):
-
-1. **Cuenta de usuario (userbot, MTProto):** una cuenta real dentro del grupo que sí recibe los borrados. Es la única que detecta de verdad, pero implica manejar una sesión de una cuenta personal, puede chocar con las reglas de Telegram sobre automatizar cuentas y arriesga un baneo.
-2. **Sonda con la propia Bot API:** guardar el `message_id` de Telegram de los mensajes (hoy no se guarda; haría falta una columna en `messages`) y, cada cierto tiempo, comprobar si siguen existiendo con una llamada inofensiva (por ejemplo `setMessageReaction` con la lista vacía, que no cambia nada visible) y tratar el error de "mensaje no encontrado" como borrado. **No está verificado** que la API responda así; habría que probarlo en un grupo de pruebas antes. Además gasta llamadas, solo detecta borrados con cierto retraso y los límites de la API obligan a revisar pocos mensajes recientes.
-3. **Dejarlo fuera.**
-
-- [ ] `[tú]` Elegir una opción (1, 2 o 3).
-- [ ] `[yo]` Si se elige la 2: probar primero en un grupo de pruebas que el error de mensaje inexistente es distinguible, y solo entonces implementar (columna con el `message_id`, tarea de revisión, burla generada por el LLM guardada en el historial). Sin lista de frases fijas.
-- [ ] `[tú]` Probar en el grupo: escribir un mensaje y borrarlo; Mailo debe molestar por haberlo borrado.
 
 ## PR S: robo de stickers
 
