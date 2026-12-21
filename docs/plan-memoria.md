@@ -72,7 +72,7 @@ Cada PR pasa `cargo fmt`, `clippy -D warnings` y `cargo test` en el CI antes de 
 - [x] `[tú]` Instalar Ollama y descargar un modelo de ~8B (la GPU tiene 10 GB de VRAM). **Elegido: `qwen3:8b`**; `llama3.1:8b` queda descartado.
 - [x] `[tú]` Telegram Desktop → grupo → Exportar historial → solo texto, formato JSON. El export trae todo el año; el importador filtra los últimos 6 meses. Se lee desde su ruta original (`--input`), fuera del repo.
 - [ ] `[tú]` Activar **Zero Data Retention** en la consola de Groq (Data Controls).
-- [ ] `[tú]` Definir `ALLOWED_CHAT_ID` como secreto de Fly (ver PR A).
+- [x] `[tú]` Definir `ALLOWED_CHAT_ID` como secreto de Fly (ver PR A).
 - [x] `[yo]` Comprobar con `git check-ignore` que `import/`, `result.json` y `memory.json` quedan ignorados antes de cualquier commit.
 
 ## Elección del modelo
@@ -164,14 +164,16 @@ Funcionalidad nueva y autónoma. Archivos: `src/db.rs`, `src/handlers.rs`, `src/
 - **Uso:** cuando Mailo responde a una interacción directa (mención, respuesta a un mensaje suyo o su nombre), con probabilidad de **2 %** envía además un sticker robado vigente, elegido al azar, con `send_sticker` y el `file_id` guardado.
 - **Limpieza:** los caducados se descartan al leer y se borran en la tarea periódica de limpieza que ya existe en `main.rs`.
 
+**Cómo quedó:** al robar, Mailo lo anuncia nombrando a la víctima y envía el sticker en ese momento. Un robo solo cuenta si la burla se pudo generar, y no se roba un sticker que ya está en la colección. Para probar, `STICKER_STEAL_PROBABILITY` y `STICKER_REUSE_PROBABILITY` (0 a 1) fuerzan las probabilidades.
+
 **Acciones:**
 
-- [ ] `[yo]` Tabla `stolen_stickers` en `init_schema` y funciones en `db.rs`: guardar (respetando el máximo de 10 y la unicidad), elegir uno vigente al azar, contar vigentes y borrar caducados.
-- [ ] `[yo]` Rama de stickers en `handle_message`: tirada al 5 %, bloqueada durante 4 horas tras un robo exitoso (según el último `stolen_at` del chat).
-- [ ] `[yo]` Burla generada por el LLM al robar (prompt con emoji, paquete y remitente), enviada como respuesta al sticker y guardada en el historial del bot (ver autoconciencia en el PR 0). Sin lista de frases.
-- [ ] `[yo]` Reutilización del sticker al responder interacciones directas, con probabilidad de 2 %.
-- [ ] `[yo]` Borrar caducados en la limpieza periódica (`main.rs`).
-- [ ] `[yo]` Tests de base de datos: caducidad, máximo de 10, duplicados, selección entre los vigentes y cálculo de la espera de 4 horas. Y tests de la decisión de robar (probabilidad y espera) aislada de Telegram para poder probarla.
+- [x] `[yo]` Tabla `stolen_stickers` en `init_schema` y funciones en `db.rs`: guardar (respetando el máximo de 10 y la unicidad), elegir uno vigente al azar, contar vigentes y borrar caducados.
+- [x] `[yo]` Rama de stickers en `handle_message`: tirada al 5 %, bloqueada durante 4 horas tras un robo exitoso (según el último `stolen_at` del chat).
+- [x] `[yo]` Burla generada por el LLM al robar (prompt con emoji, paquete y remitente), enviada como respuesta al sticker y guardada en el historial del bot (ver autoconciencia en el PR 0). Sin lista de frases.
+- [x] `[yo]` Reutilización del sticker al responder interacciones directas, con probabilidad de 2 %.
+- [x] `[yo]` Borrar caducados en la limpieza periódica (`main.rs`).
+- [x] `[yo]` Tests de base de datos: caducidad, máximo de 10, duplicados, selección entre los vigentes y cálculo de la espera de 4 horas. Y tests de la decisión de robar (probabilidad y espera) aislada de Telegram para poder probarla.
 - [ ] `[tú]` Confirmar los valores: robo 5 %, reutilización 2 %, espera de 4 horas tras un robo y máximo de 10.
 - [ ] `[tú]` Probar en el grupo: con probabilidades tan bajas, forzarlas temporalmente (por ejemplo con variables de entorno) para comprobar que roba, se burla con el LLM, respeta las 4 horas y reutiliza uno al responderle.
 
@@ -186,7 +188,7 @@ No cambia el comportamiento hasta que haya datos cargados. Archivos: `src/db.rs`
 - [x] `[yo]` Inyectar el contexto en los prompts de respuesta directa y espontánea, solo en el grupo autorizado.
 - [x] `[yo]` Reglas de memoria en `SYSTEM_PROMPT`: usarla con naturalidad, no recitarla, no inventar más allá de ella.
 - [x] `[yo]` Tests: FTS5, detección de menciones y alias, gate por chat (DMs y otros chats nunca reciben memoria).
-- [ ] `[yo]` CI en verde y despliegue.
+- [x] `[yo]` CI en verde y despliegue.
 
 **Cómo quedó (cambios respecto a lo planeado):**
 
@@ -205,7 +207,7 @@ flyctl ssh sftp shell        # put import/memory.json /data/memory.json
 flyctl ssh console -C "furry-medellin-bot load-memory /data/memory.json --delete-after"
 ```
 
-- [ ] `[tú]` Revisar `memory.json`, definir el secreto y cargarlo.
+- [x] `[ambos]` Definir el secreto y cargar `memory.json` (157 miembros, 200 recuerdos).
 
 ### Furros que Mailo no conoce (parte del PR A)
 
@@ -256,7 +258,7 @@ Archivos: nuevo módulo `src/memory/` (`export`, `chunk`, `ollama`, `extract`, `
 - [ ] `[tú]` Importar primero un trozo pequeño (~2.000 mensajes) y revisar a mano el resultado: ¿es correcto y no inventa nada?
 - [x] `[tú]` Importar el historial completo (todo 2026, `--months 12`): 654.540 mensajes usables, 1.712 tramos; salieron 157 miembros (116 con perfil) y 200 recuerdos.
 - [ ] `[tú]` Revisar a mano `memory.json` antes de cargarlo (sobre todo funas y datos sensibles). Casi todos los recuerdos salieron con importancia 4 o 5, así que ese campo no sirve para priorizar y el tope de 200 dejó cosas fuera.
-- [ ] `[ambos]` Subir y cargar `memory.json` (comandos en la sección del PR A); comprobar el conteo.
+- [x] `[ambos]` Subir y cargar `memory.json` (comandos en la sección del PR A); comprobar el conteo.
 
 **Uso** (el export puede quedarse donde está; nada de esto va al repo):
 

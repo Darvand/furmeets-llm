@@ -11,7 +11,7 @@ use tracing::{error, info};
 use tracing_subscriber::EnvFilter;
 
 use crate::{
-    handlers::{handle_command, handle_message, AppState, Command},
+    handlers::{handle_command, handle_message, AppState, Command, StickerOdds},
     llm::LlmClient,
 };
 
@@ -100,6 +100,11 @@ async fn main() -> anyhow::Result<()> {
                 ),
                 Err(err) => error!(error = %err, "Error en limpieza periódica de mensajes"),
             }
+            if let Err(err) =
+                db::delete_expired_stickers(&cleanup_pool, Utc::now().timestamp()).await
+            {
+                error!(error = %err, "Error borrando stickers caducados");
+            }
         }
     });
 
@@ -127,6 +132,10 @@ async fn main() -> anyhow::Result<()> {
         spontaneous_every_n,
         cooldown_seconds,
         allowed_chat_id,
+        StickerOdds::from_values(
+            env::var("STICKER_STEAL_PROBABILITY").ok(),
+            env::var("STICKER_REUSE_PROBABILITY").ok(),
+        ),
     ));
 
     let handler = Update::filter_message()

@@ -167,6 +167,23 @@ pub async fn init_schema(pool: &SqlitePool) -> anyhow::Result<()> {
     .await
     .context("Error creando índice de fursonas")?;
 
+    sqlx::query(
+        r#"
+        CREATE TABLE IF NOT EXISTS stolen_stickers (
+            chat_id INTEGER NOT NULL,
+            file_unique_id TEXT NOT NULL,
+            file_id TEXT NOT NULL,
+            emoji TEXT,
+            stolen_at INTEGER NOT NULL,
+            expires_at INTEGER NOT NULL,
+            PRIMARY KEY (chat_id, file_unique_id)
+        );
+        "#,
+    )
+    .execute(pool)
+    .await
+    .context("Error creando tabla stolen_stickers")?;
+
     crate::memory::store::init_schema(pool).await?;
 
     Ok(())
@@ -494,9 +511,164 @@ pub async fn cleanup_old_messages(
     Ok(result.rows_affected())
 }
 
+/// Sticker que Mailo tiene robado y todavía puede usar.
+#[derive(Debug, Clone, FromRow, PartialEq, Eq)]
+pub struct StolenSticker {
+    pub file_id: String,
+    pub emoji: Option<String>,
+}
+
+/// Lo necesario para decidir si se puede robar un sticker en un chat.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StickerStash {
+    /// Stickers vigentes.
+    pub active: i64,
+    /// Cuándo fue el último robo que se conserva.
+    pub last_stolen_at: Option<i64>,
+    /// El sticker que se quiere robar ya está en la colección.
+    pub already_owned: bool,
+}
+
+pub async fn get_sticker_stash(
+    pool: &SqlitePool,
+    chat_id: i64,
+    file_unique_id: &str,
+    now_ts: i64,
+) -> anyhow::Result<StickerStash> {
+    let (active, last_stolen_at, owned): (i64, Option<i64>, i64) = sqlx::query_as(
+        r#"
+        SELECT
+            COUNT(CASE WHEN expires_at > ?1 THEN 1 END),
+            MAX(stolen_at),
+            COUNT(CASE WHEN expires_at > ?1 AND file_unique_id = ?2 THEN 1 END)
+        FROM stolen_stickers
+        WHERE chat_id = ?3;
+        "#,
+    )
+    .bind(now_ts)
+    .bind(file_unique_id)
+    .bind(chat_id)
+    .fetch_one(pool)
+    .await
+    .context("Error consultando los stickers robados")?;
+
+    Ok(StickerStash {
+        active,
+        last_stolen_at,
+        already_owned: owned > 0,
+    })
+}
+
+pub async fn save_stolen_sticker(
+    pool: &SqlitePool,
+    chat_id: i64,
+    file_unique_id: &str,
+    file_id: &str,
+    emoji: Option<&str>,
+    stolen_at: i64,
+    expires_at: i64,
+) -> anyhow::Result<()> {
+    sqlx::query(
+        r#"
+        INSERT INTO stolen_stickers
+            (chat_id, file_unique_id, file_id, emoji, stolen_at, expires_at)
+        VALUES (?, ?, ?, ?, ?, ?)
+        ON CONFLICT(chat_id, file_unique_id) DO UPDATE SET
+            file_id = excluded.file_id,
+            emoji = excluded.emoji,
+            stolen_at = excluded.stolen_at,
+            expires_at = excluded.expires_at;
+        "#,
+    )
+    .bind(chat_id)
+    .bind(file_unique_id)
+    .bind(file_id)
+    .bind(emoji)
+    .bind(stolen_at)
+    .bind(expires_at)
+    .execute(pool)
+    .await
+    .context("Error guardando el sticker robado")?;
+    Ok(())
+}
+
+/// Un sticker vigente del chat, elegido al azar.
+pub async fn random_stolen_sticker(
+    pool: &SqlitePool,
+    chat_id: i64,
+    now_ts: i64,
+) -> anyhow::Result<Option<StolenSticker>> {
+    sqlx::query_as(
+        r#"
+        SELECT file_id, emoji
+        FROM stolen_stickers
+        WHERE chat_id = ? AND expires_at > ?
+        ORDER BY RANDOM()
+        LIMIT 1;
+        "#,
+    )
+    .bind(chat_id)
+    .bind(now_ts)
+    .fetch_optional(pool)
+    .await
+    .context("Error eligiendo un sticker robado")
+}
+
+pub async fn delete_expired_stickers(pool: &SqlitePool, now_ts: i64) -> anyhow::Result<u64> {
+    let result = sqlx::query("DELETE FROM stolen_stickers WHERE expires_at <= ?;")
+        .bind(now_ts)
+        .execute(pool)
+        .await
+        .context("Error borrando stickers caducados")?;
+    Ok(result.rows_affected())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn test_stolen_stickers_expire_and_stay_unique() {
+        let pool = init_pool("sqlite::memory:").await.expect("pool en memoria");
+        let empty = get_sticker_stash(&pool, 1, "a", 0).await.unwrap();
+        assert_eq!(empty.active, 0);
+        assert_eq!(empty.last_stolen_at, None);
+        assert!(!empty.already_owned);
+
+        save_stolen_sticker(&pool, 1, "a", "file-a", Some("x"), 100, 200)
+            .await
+            .unwrap();
+        save_stolen_sticker(&pool, 1, "a", "file-a2", None, 110, 200)
+            .await
+            .unwrap();
+        save_stolen_sticker(&pool, 1, "b", "file-b", None, 120, 500)
+            .await
+            .unwrap();
+        save_stolen_sticker(&pool, 2, "c", "file-c", None, 900, 999)
+            .await
+            .unwrap();
+
+        let stash = get_sticker_stash(&pool, 1, "a", 150).await.unwrap();
+        assert_eq!(stash.active, 2, "el duplicado no suma");
+        assert_eq!(stash.last_stolen_at, Some(120));
+        assert!(stash.already_owned);
+
+        // "a" caducado: ya no cuenta ni se elige.
+        let later = get_sticker_stash(&pool, 1, "a", 300).await.unwrap();
+        assert_eq!(later.active, 1);
+        assert!(!later.already_owned);
+        for _ in 0..10 {
+            let picked = random_stolen_sticker(&pool, 1, 300).await.unwrap().unwrap();
+            assert_eq!(picked.file_id, "file-b");
+        }
+        assert!(random_stolen_sticker(&pool, 1, 500)
+            .await
+            .unwrap()
+            .is_none());
+
+        assert_eq!(delete_expired_stickers(&pool, 300).await.unwrap(), 1);
+        pool.close().await;
+    }
 
     #[tokio::test]
     async fn test_fursona_upsert_lookup_and_delete() {
