@@ -1,6 +1,7 @@
 mod db;
 mod handlers;
 mod llm;
+mod memory;
 
 use anyhow::Context;
 use chrono::Utc;
@@ -26,6 +27,12 @@ async fn main() -> anyhow::Result<()> {
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
         )
         .init();
+
+    // Subcomandos de la memoria del grupo: se ejecutan en local y no arrancan el bot.
+    let cli_args: Vec<String> = env::args().skip(1).collect();
+    if cli_args.first().map(String::as_str) == Some("import-history") {
+        return memory::run_import_history(&cli_args[1..]).await;
+    }
 
     let database_url = env::var("DATABASE_URL")
         .unwrap_or_else(|_| "sqlite:furry_medellin.db?mode=rwc".to_string());

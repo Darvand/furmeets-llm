@@ -20,7 +20,7 @@ Documento de seguimiento. Cada fase tiene casillas que se marcan en el mismo PR 
 | Tema | Decisión |
 |---|---|
 | Costo | Todo gratis |
-| Procesamiento del historial | **Local con Ollama y un modelo Llama** (el chat no sale del PC). Gemini gratis no sirve: Google puede usar y revisar por humanos lo que se envía |
+| Procesamiento del historial | **Local con Ollama y `qwen3:8b`** (el chat no sale del PC; ver "Elección del modelo"). Gemini gratis no sirve: Google puede usar y revisar por humanos lo que se envía |
 | Memoria continua | **Resumen semanal automático** con Groq (con Zero Data Retention activado) |
 | Funas y temas delicados | Se pueden usar **libremente**, como un amigo más, sin ensañarse ni revelar datos sensibles |
 | Nombre "Mailo" | Responde **siempre que lo nombran**, aunque hablen de él en tercera persona |
@@ -69,11 +69,33 @@ Cada PR pasa `cargo fmt`, `clippy -D warnings` y `cargo test` en el CI antes de 
 
 ## Pasos previos
 
-- [ ] `[tú]` Instalar Ollama (`winget install Ollama.Ollama`) y descargar un modelo Llama (empezar con uno de ~8B; la GPU tiene 10 GB de VRAM). Verificar la versión más reciente disponible y su calidad en español.
-- [ ] `[tú]` Telegram Desktop → grupo → Exportar historial → solo texto, formato JSON, últimos 6 meses. Guardarlo en `import/result.json` (carpeta ignorada por git).
+- [x] `[tú]` Instalar Ollama y descargar un modelo de ~8B (la GPU tiene 10 GB de VRAM). **Elegido: `qwen3:8b`**; `llama3.1:8b` queda descartado.
+- [x] `[tú]` Telegram Desktop → grupo → Exportar historial → solo texto, formato JSON. El export trae todo el año; el importador filtra los últimos 6 meses. Se lee desde su ruta original (`--input`), fuera del repo.
 - [ ] `[tú]` Activar **Zero Data Retention** en la consola de Groq (Data Controls).
 - [ ] `[yo]` Obtener el ID del grupo desde la base de datos en Fly (`messages.chat_id`) y ponerlo como `ALLOWED_CHAT_ID` en `fly.toml`.
-- [ ] `[yo]` Comprobar con `git check-ignore` que `import/`, `result.json` y `memory.json` quedan ignorados antes de cualquier commit.
+- [x] `[yo]` Comprobar con `git check-ignore` que `import/`, `result.json` y `memory.json` quedan ignorados antes de cualquier commit.
+
+## Elección del modelo
+
+Prueba con la misma muestra real (120 mensajes, ~3.200 tokens), mismo prompt y mismo esquema JSON; ambos devuelven JSON válido.
+
+| | `llama3.1:8b` | `qwen3:8b` (`think:false`) |
+|---|---|---|
+| Hechos de cada miembro | copia mensajes literales | los resume |
+| Apodos | **inventa** apodos burlones que nadie usó | no inventa |
+| Datos concretos (estaturas, etc.) | no los capta | los capta bien |
+| Velocidad en caliente | ~110 tok/s generando | ~100 tok/s generando |
+
+Ambos procesan el prompt a ~4.000 tok/s con 8192 de contexto y caben al 100 % en la GPU. Notas para el importador:
+
+- Usa `think:false` y `keep_alive` largo (la carga en frío tarda ~10 s).
+- **Hay que limitar la salida** (`num_predict`): con JSON estructurado el modelo puede entrar en un bucle y generar decenas de miles de tokens en una sola llamada (ocurrió en el primer piloto).
+- `qwen3` subestimó un meet (importancia 1): el prompt da criterios explícitos de importancia.
+- Los nombres con símbolos Unicode se transcriben mal: el prompt identifica a cada miembro con `#id` y se resuelve por `from_id`.
+- Los apodos que devuelve el modelo solo se aceptan si aparecen en el texto del tramo y en ≥ 2 tramos.
+- Medido con el export real (6 meses, bots excluidos): ~431 mil mensajes usables, **1.113 tramos** y ~12 s por tramo, o sea **unas 3 h 40 min**. El progreso es reanudable.
+
+**Hallazgos del piloto (2.000 mensajes seguidos, 5 tramos).** El modelo local de 8B funciona de punta a punta, pero la primera versión no era aceptable: afirmaba bromas como hechos sobre personas reales, incluía orientación sexual y salud, atribuía a una persona lo que dijo otra y rellenaba perfiles con frases genéricas. Se corrigió con un prompt más estricto, cotas en el esquema y filtros en el código (datos sensibles, relleno, sujeto distinto, mínimo de 3 hechos por perfil). Lo que sigue sin resolverse y **hay que revisar a mano**: algún chiste interno sigue pasando como dato, los nombres con tipografías raras salen mal escritos y casi todo recibe importancia 3. Los perfiles mejoran con más datos por persona (el historial completo), pero conviene revisarlos antes de cargarlos.
 
 ## PR docs: este documento
 
@@ -199,19 +221,40 @@ Cuando le mencionan a otro furro, Mailo lo busca en la memoria creada con el **r
 
 ## PR B: importador local y carga a producción
 
-Archivos: nuevo módulo `src/memory/`, `src/main.rs`, `Cargo.toml` (`regex`), `.gitignore`, `deploy/README.md`.
+Archivos: nuevo módulo `src/memory/` (`export`, `chunk`, `ollama`, `extract`, `reduce`), `src/main.rs`, `Cargo.toml` (`regex`), `.gitignore`.
 
-- [ ] `[yo]` Parseo en streaming de `result.json` (sin cargar 400 MB en memoria); solo mensajes de usuarios con texto (el campo `text` puede ser string o lista de fragmentos).
-- [ ] `[yo]` Limpieza de privacidad antes de cualquier LLM: teléfonos, emails y URLs.
-- [ ] `[yo]` Tabla de hablantes (`from_id` → user_id con sus alias) y exclusión de bots (Mailo, `@furmeets_bot`) con `--exclude-name`.
-- [ ] `[yo]` Compactar repeticiones reutilizando `compact_messages` y trocear por huecos de tiempo (> 3 h) o ~5-6k tokens.
-- [ ] `[yo]` Cliente de Ollama con salida JSON estructurada; extracción por tramo (`events` y `facts`); 1 reintento si el JSON es inválido; progreso reanudable en un `.jsonl` local.
-- [ ] `[yo]` Reducción: deduplicar y fusionar recuerdos (objetivo ~100-200 con importancia ≥ 3), generar un perfil de ≤ 120 palabras con apodos por cada miembro con mensajes suficientes, y resolver nombres a `user_id`.
-- [ ] `[yo]` Salida `memory.json` y subcomando `load-memory` (reemplaza las filas `source='import'` y borra el archivo).
-- [ ] `[yo]` `.gitignore` con `import/`, `result.json`, `memory.json` y los archivos de progreso; documentar el flujo en `deploy/README.md`.
+**Alcance:** este PR entrega `import-history` (de `result.json` a `memory.json`). El subcomando `load-memory` pasa al **PR A**, porque necesita las tablas `member_profiles` y `memories` que crea ese PR.
+
+- [x] `[yo]` Parseo en streaming de `result.json` (sin cargar 400 MB en memoria); solo mensajes de usuarios con texto (el campo `text` puede ser string o lista de fragmentos).
+- [x] `[yo]` Limpieza de privacidad antes de cualquier LLM: teléfonos (9 dígitos o más), emails y URLs.
+- [x] `[yo]` Tabla de hablantes (`from_id` → id de Telegram con sus alias) y exclusión de bots con `--exclude-name` y `--exclude-id`.
+- [x] `[yo]` Compactar repeticiones y ráfagas y trocear por huecos de tiempo (> 3 h) o ~12.000 caracteres. *No reutiliza `compact_messages`: ese trabaja sobre `StoredMessage` (esquema de la base) y vive en `handlers.rs`; aquí hace falta otro formato de línea (`#id nombre: texto`).*
+- [x] `[yo]` Cliente de Ollama con salida JSON estructurada, tope de tokens de salida (evita generaciones descontroladas), 1 reintento si el JSON es inválido o se corta, y negativa a usar un Ollama que no sea local; progreso reanudable en un `.jsonl` local.
+- [x] `[yo]` Reducción: fusionar recuerdos repetidos entre tramos (objetivo ~100-200 con importancia ≥ 3), perfil de ≤ 120 palabras por miembro con mensajes suficientes, apodos confirmados en ≥ 2 tramos, y participantes como ids de Telegram.
+- [x] `[yo]` Salida `memory.json` (escritura atómica). El formato queda definido en `reduce.rs` (`MemoryFile`).
+- [ ] `[yo]` Subcomando `load-memory` → **movido al PR A**.
+- [x] `[yo]` `.gitignore` con `import/`, `result.json`, `memory.json` y los archivos de progreso.
 - [ ] `[tú]` Importar primero un trozo pequeño (~2.000 mensajes) y revisar a mano el resultado: ¿es correcto y no inventa nada?
-- [ ] `[tú]` Si el piloto es bueno, importar el historial completo.
-- [ ] `[ambos]` Subir con `flyctl ssh sftp` a `/data/memory.json` y ejecutar `flyctl ssh console -C "furry-medellin-bot load-memory /data/memory.json"`; comprobar el conteo de filas.
+- [x] `[tú]` Importar el historial completo (todo 2026, `--months 12`): 654.540 mensajes usables, 1.712 tramos; salieron 157 miembros (116 con perfil) y 200 recuerdos.
+- [ ] `[tú]` Revisar a mano `memory.json` antes de cargarlo (sobre todo funas y datos sensibles). Casi todos los recuerdos salieron con importancia 4 o 5, así que ese campo no sirve para priorizar y el tope de 200 dejó cosas fuera.
+- [ ] `[ambos]` Subir con `flyctl ssh sftp` a `/data/memory.json` y ejecutar `flyctl ssh console -C "furry-medellin-bot load-memory /data/memory.json"` (cuando exista `load-memory`); comprobar el conteo de filas.
+
+**Uso** (el export puede quedarse donde está; nada de esto va al repo):
+
+```
+# 1. Ver cuántos tramos son y cuánto tardaría, sin llamar al modelo
+furry-medellin-bot import-history --input "<ruta>/result.json" --exclude-id <id bot 1> --exclude-id <id bot 2> --dry-run
+
+# 2. Piloto: 2.000 mensajes seguidos del medio
+furry-medellin-bot import-history --input "<ruta>/result.json" --exclude-id ... --pilot 2000 \
+    --output import/piloto.json --progress import/piloto.progress.jsonl
+
+# 3. Historial completo (6 meses por defecto; --months 12 para todo el año).
+#    Se puede interrumpir y repetir el mismo comando.
+furry-medellin-bot import-history --input "<ruta>/result.json" --exclude-id ...
+```
+
+Los ids de los bots se ven con `from_id` en el export (`user<id>`). `--help` lista todas las opciones.
 - [ ] `[tú]` Probar en el grupo: preguntar por un miembro por nombre, apodo y `@username`; y en un chat privado con el bot la misma pregunta **no** debe usar memoria.
 
 ## PR C: resumen semanal automático
