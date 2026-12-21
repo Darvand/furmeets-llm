@@ -291,7 +291,7 @@ pub async fn handle_message(bot: Bot, msg: Message, state: Arc<AppState>) -> Res
         if !state.cooldown.try_acquire().await {
             bot.send_message(
                 msg.chat.id,
-                "bro calma que me tienen corriendo mucho, dame unos segundos",
+                crate::cooldown_phrases::random_cooldown_phrase(),
             )
             .reply_to(msg.id)
             .await?;
