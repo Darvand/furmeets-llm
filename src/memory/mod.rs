@@ -8,7 +8,9 @@ mod chunk;
 mod export;
 mod extract;
 mod ollama;
+pub mod recall;
 mod reduce;
+pub mod store;
 
 use anyhow::{bail, Context};
 use chrono::DateTime;

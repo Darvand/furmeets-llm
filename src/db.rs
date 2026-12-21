@@ -167,6 +167,8 @@ pub async fn init_schema(pool: &SqlitePool) -> anyhow::Result<()> {
     .await
     .context("Error creando índice de fursonas")?;
 
+    crate::memory::store::init_schema(pool).await?;
+
     Ok(())
 }
 

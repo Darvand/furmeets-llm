@@ -36,6 +36,14 @@ async fn main() -> anyhow::Result<()> {
 
     let database_url = env::var("DATABASE_URL")
         .unwrap_or_else(|_| "sqlite:furry_medellin.db?mode=rwc".to_string());
+    if cli_args.first().map(String::as_str) == Some("load-memory") {
+        return memory::store::run_load_memory(
+            &cli_args[1..],
+            &database_url,
+            Utc::now().timestamp(),
+        )
+        .await;
+    }
     let groq_api_key = env::var("GROQ_API_KEY").ok();
     let gemini_api_key = env::var("GEMINI_API_KEY").ok();
     let groq_model = env::var("GROQ_MODEL").ok();
@@ -51,6 +59,15 @@ async fn main() -> anyhow::Result<()> {
         .ok()
         .and_then(|v| v.parse::<u64>().ok())
         .unwrap_or(15);
+
+    // Sin ALLOWED_CHAT_ID la memoria del grupo queda desactivada.
+    let allowed_chat_id = env::var("ALLOWED_CHAT_ID")
+        .ok()
+        .and_then(|v| v.trim().parse::<i64>().ok());
+    info!(
+        memory_enabled = allowed_chat_id.is_some(),
+        "Memoria del grupo"
+    );
 
     info!("Inicializando SQLite en {database_url}...");
     let pool = db::init_pool(&database_url).await?;
@@ -109,6 +126,7 @@ async fn main() -> anyhow::Result<()> {
         bot_username,
         spontaneous_every_n,
         cooldown_seconds,
+        allowed_chat_id,
     ));
 
     let handler = Update::filter_message()

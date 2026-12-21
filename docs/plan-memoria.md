@@ -72,7 +72,7 @@ Cada PR pasa `cargo fmt`, `clippy -D warnings` y `cargo test` en el CI antes de 
 - [x] `[tú]` Instalar Ollama y descargar un modelo de ~8B (la GPU tiene 10 GB de VRAM). **Elegido: `qwen3:8b`**; `llama3.1:8b` queda descartado.
 - [x] `[tú]` Telegram Desktop → grupo → Exportar historial → solo texto, formato JSON. El export trae todo el año; el importador filtra los últimos 6 meses. Se lee desde su ruta original (`--input`), fuera del repo.
 - [ ] `[tú]` Activar **Zero Data Retention** en la consola de Groq (Data Controls).
-- [ ] `[yo]` Obtener el ID del grupo desde la base de datos en Fly (`messages.chat_id`) y ponerlo como `ALLOWED_CHAT_ID` en `fly.toml`.
+- [ ] `[tú]` Definir `ALLOWED_CHAT_ID` como secreto de Fly (ver PR A).
 - [x] `[yo]` Comprobar con `git check-ignore` que `import/`, `result.json` y `memory.json` quedan ignorados antes de cualquier commit.
 
 ## Elección del modelo
@@ -179,14 +179,33 @@ Funcionalidad nueva y autónoma. Archivos: `src/db.rs`, `src/handlers.rs`, `src/
 
 No cambia el comportamiento hasta que haya datos cargados. Archivos: `src/db.rs`, `src/handlers.rs`, `src/llm.rs`, `Cargo.toml` (`strsim`), `fly.toml`.
 
-- [ ] `[yo]` Tablas en `init_schema`: `member_profiles`, `memories`, `memories_fts` (FTS5; ya habilitado en el SQLite empaquetado) y `meta`.
-- [ ] `[yo]` Funciones en `db.rs` (mismo estilo que `upsert_fursona`): upsert y lookup de perfiles, inserción/reemplazo de recuerdos por `source`, búsqueda FTS, get/set de `meta`.
-- [ ] `[yo]` `AppState.allowed_chat_id` desde `ALLOWED_CHAT_ID`; sin valor, la memoria queda desactivada.
-- [ ] `[yo]` `build_memory_context`: perfil del autor, hasta 3 perfiles mencionados (alias, `@username` vía `fursonas`, autor del mensaje respondido) y hasta 4 recuerdos por FTS5; presupuesto de ~700 tokens.
-- [ ] `[yo]` Inyectar el contexto en los prompts de respuesta directa y espontánea, solo en el grupo autorizado.
-- [ ] `[yo]` Reglas de memoria en `SYSTEM_PROMPT`: usarla con naturalidad, no recitarla, no inventar más allá de ella.
-- [ ] `[yo]` Tests: FTS5, detección de menciones y alias, gate por chat (DMs y otros chats nunca reciben memoria).
+- [x] `[yo]` Tablas en `init_schema`: `member_profiles`, `memories`, `memories_fts` (FTS5; ya habilitado en el SQLite empaquetado) y `meta`.
+- [x] `[yo]` Funciones en `db.rs` (mismo estilo que `upsert_fursona`): upsert y lookup de perfiles, inserción/reemplazo de recuerdos por `source`, búsqueda FTS, get/set de `meta`.
+- [x] `[yo]` `AppState.allowed_chat_id` desde `ALLOWED_CHAT_ID`; sin valor, la memoria queda desactivada.
+- [x] `[yo]` `build_memory_context`: perfil del autor, hasta 3 perfiles mencionados (alias, `@username` vía `fursonas`, autor del mensaje respondido) y hasta 4 recuerdos por FTS5; presupuesto de ~700 tokens.
+- [x] `[yo]` Inyectar el contexto en los prompts de respuesta directa y espontánea, solo en el grupo autorizado.
+- [x] `[yo]` Reglas de memoria en `SYSTEM_PROMPT`: usarla con naturalidad, no recitarla, no inventar más allá de ella.
+- [x] `[yo]` Tests: FTS5, detección de menciones y alias, gate por chat (DMs y otros chats nunca reciben memoria).
 - [ ] `[yo]` CI en verde y despliegue.
+
+**Cómo quedó (cambios respecto a lo planeado):**
+
+- El código de la memoria vive en `src/memory/` (`store.rs`: tablas y `load-memory`; `recall.rs`: menciones y contexto). Lo aprendido va todo en `learned_people` (con o sin miembro asociado), así que una nueva carga no lo pisa.
+- **Los prompts con memoria van solo por Groq.** Si Groq falla, se responde sin memoria, para que los perfiles no lleguen a Gemini gratis.
+- `ALLOWED_CHAT_ID` se define como **secreto de Fly**, no en `fly.toml`: el repo es público. Es `-100` seguido del campo `id` del principio de `result.json`.
+- `load-memory` conserva el archivo salvo que se pase `--delete-after`.
+- Ante un nombre parecido pregunta por el candidato más cercano (uno solo), para que un "sí" no sea ambiguo.
+- Las palabras capitalizadas solo cuentan como nombre dentro de una pregunta.
+
+**Cargar la memoria en producción:**
+
+```
+flyctl secrets set ALLOWED_CHAT_ID=-100<id del export>
+flyctl ssh sftp shell        # put import/memory.json /data/memory.json
+flyctl ssh console -C "furry-medellin-bot load-memory /data/memory.json --delete-after"
+```
+
+- [ ] `[tú]` Revisar `memory.json`, definir el secreto y cargarlo.
 
 ### Furros que Mailo no conoce (parte del PR A)
 
@@ -209,14 +228,14 @@ Cuando le mencionan a otro furro, Mailo lo busca en la memoria creada con el **r
 
 **Acciones:**
 
-- [ ] `[yo]` Añadir `LlmRoute::GroqOnly` en `llm.rs` (ruta que nunca cae a Gemini gratis); la reutiliza el PR C.
-- [ ] `[yo]` Tablas `pending_questions` y `learned_people`, y funciones en `db.rs`.
-- [ ] `[yo]` Detección de nombres mencionados que no coinciden con nada (`@usernames`, nombres capitalizados con una lista de palabras comunes para evitar falsos positivos).
-- [ ] `[yo]` Búsqueda exacta, luego por similitud (`strsim`, añadir a `Cargo.toml`) y luego desconocido.
-- [ ] `[yo]` El código entrega al LLM el resultado estructurado (coincidencia, candidatos parecidos o desconocido) y el LLM redacta la pregunta con el estilo de Mailo; el código registra la pregunta pendiente con el id del mensaje enviado.
-- [ ] `[yo]` Manejo de la respuesta (reply) a una pregunta pendiente: confirmación, rechazo y descripción libre, con la extracción por LLM.
-- [ ] `[yo]` Incluir alias y `learned_people` en `build_memory_context`.
-- [ ] `[yo]` Tests: coincidencia exacta, parecida y desconocida; caducidad de preguntas; un nombre aprendido se reconoce la siguiente vez; las enseñanzas no sobrescriben perfiles.
+- [x] `[yo]` Añadir `LlmRoute::GroqOnly` en `llm.rs` (ruta que nunca cae a Gemini gratis); la reutiliza el PR C.
+- [x] `[yo]` Tablas `pending_questions` y `learned_people`, y funciones en `db.rs`.
+- [x] `[yo]` Detección de nombres mencionados que no coinciden con nada (`@usernames`, nombres capitalizados con una lista de palabras comunes para evitar falsos positivos).
+- [x] `[yo]` Búsqueda exacta, luego por similitud (`strsim`, añadir a `Cargo.toml`) y luego desconocido.
+- [x] `[yo]` El código entrega al LLM el resultado estructurado (coincidencia, candidatos parecidos o desconocido) y el LLM redacta la pregunta con el estilo de Mailo; el código registra la pregunta pendiente con el id del mensaje enviado.
+- [x] `[yo]` Manejo de la respuesta (reply) a una pregunta pendiente: confirmación, rechazo y descripción libre, con la extracción por LLM.
+- [x] `[yo]` Incluir alias y `learned_people` en `build_memory_context`.
+- [x] `[yo]` Tests: coincidencia exacta, parecida y desconocida; caducidad de preguntas; un nombre aprendido se reconoce la siguiente vez; las enseñanzas no sobrescriben perfiles.
 - [ ] `[tú]` Probar en el grupo: mencionar a un miembro con el nombre bien escrito, mal escrito y a alguien inexistente, y comprobar que pregunta lo correcto en cada caso.
 
 ## PR B: importador local y carga a producción
@@ -232,12 +251,12 @@ Archivos: nuevo módulo `src/memory/` (`export`, `chunk`, `ollama`, `extract`, `
 - [x] `[yo]` Cliente de Ollama con salida JSON estructurada, tope de tokens de salida (evita generaciones descontroladas), 1 reintento si el JSON es inválido o se corta, y negativa a usar un Ollama que no sea local; progreso reanudable en un `.jsonl` local.
 - [x] `[yo]` Reducción: fusionar recuerdos repetidos entre tramos (objetivo ~100-200 con importancia ≥ 3), perfil de ≤ 120 palabras por miembro con mensajes suficientes, apodos confirmados en ≥ 2 tramos, y participantes como ids de Telegram.
 - [x] `[yo]` Salida `memory.json` (escritura atómica). El formato queda definido en `reduce.rs` (`MemoryFile`).
-- [ ] `[yo]` Subcomando `load-memory` → **movido al PR A**.
+- [x] `[yo]` Subcomando `load-memory` → hecho en el PR A.
 - [x] `[yo]` `.gitignore` con `import/`, `result.json`, `memory.json` y los archivos de progreso.
 - [ ] `[tú]` Importar primero un trozo pequeño (~2.000 mensajes) y revisar a mano el resultado: ¿es correcto y no inventa nada?
 - [x] `[tú]` Importar el historial completo (todo 2026, `--months 12`): 654.540 mensajes usables, 1.712 tramos; salieron 157 miembros (116 con perfil) y 200 recuerdos.
 - [ ] `[tú]` Revisar a mano `memory.json` antes de cargarlo (sobre todo funas y datos sensibles). Casi todos los recuerdos salieron con importancia 4 o 5, así que ese campo no sirve para priorizar y el tope de 200 dejó cosas fuera.
-- [ ] `[ambos]` Subir con `flyctl ssh sftp` a `/data/memory.json` y ejecutar `flyctl ssh console -C "furry-medellin-bot load-memory /data/memory.json"` (cuando exista `load-memory`); comprobar el conteo de filas.
+- [ ] `[ambos]` Subir y cargar `memory.json` (comandos en la sección del PR A); comprobar el conteo.
 
 **Uso** (el export puede quedarse donde está; nada de esto va al repo):
 
