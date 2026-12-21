@@ -6,3 +6,9 @@
 *.db-shm
 *.db-wal
 *.db-journal
+
+# Memoria del grupo: datos privados, nunca al repo
+/import/
+result.json
+memory.json
+*.progress.jsonl
