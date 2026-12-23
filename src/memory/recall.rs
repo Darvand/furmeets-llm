@@ -1,6 +1,8 @@
 //! Uso de la memoria al responder: a quién mencionan, qué contexto va en el prompt y cómo se
 //! interpretan las respuestas a "¿quién es?". Todo es lógica sobre datos ya leídos de la base.
 
+use std::collections::HashMap;
+
 use super::{
     extract::is_sensitive,
     store::{Learned, Memory, Profile},
@@ -17,6 +19,16 @@ const MAX_QUERY_TERMS: usize = 8;
 const MAX_NOTE_CHARS: usize = 200;
 /// Similitud Jaro-Winkler mínima para preguntar "¿hablas de X?".
 const SIMILAR_THRESHOLD: f64 = 0.88;
+
+/// Tope de personas que Mailo etiqueta en un mismo mensaje, para no notificar a medio grupo.
+const MAX_TAGS: usize = 3;
+
+/// Especies y palabras corrientes que pueden ser apodo de alguien: solas no etiquetan a nadie,
+/// porque casi siempre se usan en su sentido normal.
+const NEVER_TAG: &[&str] = &[
+    "amor", "angel", "cielo", "conejo", "dragon", "gata", "gato", "husky", "leon", "lince", "loba",
+    "lobo", "luna", "nube", "ocelote", "oso", "panda", "perro", "rey", "tigre", "zorra", "zorro",
+];
 
 /// Palabras que nunca se toman como nombre de alguien ni como término de búsqueda.
 const COMMON_WORDS: &[&str] = &[
@@ -256,6 +268,78 @@ impl Directory {
         (ids, others)
     }
 
+    /// Miembro con perfil al que se refiere `key`; `None` si nadie o si lo comparten varios.
+    fn only_profile(&self, key: &str) -> Option<i64> {
+        let mut ids = self
+            .names
+            .iter()
+            .filter(|(name, _)| name == key)
+            .filter_map(|(_, id)| *id);
+        let id = ids.next()?;
+        (ids.all(|other| other == id) && self.profile(id).is_some()).then_some(id)
+    }
+
+    /// Cambia el nombre o apodo de los miembros con perfil por su `@username` para que Telegram
+    /// les avise. Solo la primera vez que aparece cada uno y hasta `MAX_TAGS` personas.
+    pub fn tag(&self, text: &str, usernames: &HashMap<i64, String>) -> String {
+        let words = word_spans(text);
+        let longest = self
+            .names
+            .iter()
+            .map(|(name, _)| name.split(' ').count())
+            .max()
+            .unwrap_or(0);
+        let mut out = String::with_capacity(text.len());
+        let mut copied = 0;
+        let mut tagged: Vec<i64> = Vec::new();
+        let mut i = 0;
+
+        while i < words.len() && tagged.len() < MAX_TAGS {
+            // El nombre más largo gana: "Cometa Azul" antes que "Cometa".
+            let found = (1..=longest.min(words.len() - i)).rev().find_map(|len| {
+                let slice = &words[i..i + len];
+                let joined = slice
+                    .windows(2)
+                    .all(|w| text[w[0].1..w[1].0].chars().all(|c| c == ' ' || c == '-'));
+                if !joined {
+                    return None;
+                }
+                let key = slice
+                    .iter()
+                    .map(|&(start, end)| normalize(&text[start..end]))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                if NEVER_TAG.contains(&key.as_str()) {
+                    return None;
+                }
+                self.only_profile(&key).map(|id| (len, id))
+            });
+            let Some((len, id)) = found else {
+                i += 1;
+                continue;
+            };
+            let (mut start, end) = (words[i].0, words[i + len - 1].1);
+            i += len;
+            let Some(username) = usernames.get(&id) else {
+                continue;
+            };
+            if tagged.contains(&id) {
+                continue;
+            }
+            tagged.push(id);
+            // Si ya venía como "@apodo", la arroba se reemplaza junto con el apodo.
+            if text[..start].ends_with('@') {
+                start -= 1;
+            }
+            out.push_str(&text[copied..start]);
+            out.push('@');
+            out.push_str(username);
+            copied = end;
+        }
+        out.push_str(&text[copied..]);
+        out
+    }
+
     /// Hasta 3 miembros con un nombre parecido a `name` (errores de tipeo o copias distintas).
     pub fn similar(&self, name: &str) -> Vec<(i64, String)> {
         let key = normalize(name);
@@ -279,6 +363,23 @@ impl Directory {
         }
         out
     }
+}
+
+/// Posiciones en bytes de cada palabra (letras, números y `_`).
+fn word_spans(text: &str) -> Vec<(usize, usize)> {
+    let mut spans = Vec::new();
+    let mut start = None;
+    for (i, c) in text.char_indices() {
+        if c.is_alphanumeric() || c == '_' {
+            start.get_or_insert(i);
+        } else if let Some(from) = start.take() {
+            spans.push((from, i));
+        }
+    }
+    if let Some(from) = start {
+        spans.push((from, text.len()));
+    }
+    spans
 }
 
 /// Primer nombre por el que preguntan y que no está en el directorio. `ignored` son usernames
@@ -526,6 +627,46 @@ mod tests {
         assert!(d.mentioned("brunolandia").0.is_empty());
         assert_eq!(d.find_member("bruno"), Some(2));
         assert_eq!(d.find_member("pelusa"), None);
+    }
+
+    #[test]
+    fn etiqueta_a_los_miembros_con_perfil() {
+        let d = directory();
+        let users = HashMap::from([(1, "Cometa_A".to_string()), (2, "bruno_x".to_string())]);
+        assert_eq!(
+            d.tag("jaja Cometa Azul y brúno, que hacen", &users),
+            "jaja @Cometa_A y @bruno_x, que hacen"
+        );
+        // Solo la primera vez, y un "@apodo" inventado se corrige.
+        assert_eq!(
+            d.tag("@chispas ven, chispas!", &users),
+            "@Cometa_A ven, chispas!"
+        );
+        // Sin perfil, sin username o ya etiquetado: se deja igual.
+        for text in ["pelusa y brunolandia", "hola @bruno_x", "cometa_azul"] {
+            assert_eq!(d.tag(text, &users), text);
+        }
+        assert_eq!(d.tag("hola bruno", &HashMap::new()), "hola bruno");
+    }
+
+    #[test]
+    fn no_etiqueta_nombres_dudosos_ni_a_demasiados() {
+        let d = Directory::new(
+            vec![
+                profile(1, "Ana Uno", "Lobo"),
+                profile(2, "Beto", "Pipe"),
+                profile(3, "Caro", "Pipe"),
+                profile(4, "Dani", ""),
+                profile(5, "Emma", ""),
+            ],
+            vec![],
+        );
+        let users: HashMap<i64, String> = (1..=5).map(|i| (i, format!("user{i}"))).collect();
+        assert_eq!(d.tag("un lobo y pipe", &users), "un lobo y pipe");
+        assert_eq!(
+            d.tag("beto caro dani emma", &users),
+            "@user2 @user3 @user4 emma"
+        );
     }
 
     #[test]

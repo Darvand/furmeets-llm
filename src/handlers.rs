@@ -280,6 +280,14 @@ pub async fn handle_message(bot: Bot, msg: Message, state: Arc<AppState>) -> Res
         return Ok(());
     }
 
+    if memory_enabled(state.allowed_chat_id, msg.chat.id.0) {
+        remember_username(&state, user).await;
+        let replied = msg.reply_to_message().and_then(|r| r.from.as_ref());
+        if let Some(other) = replied.filter(|u| !u.is_bot) {
+            remember_username(&state, other).await;
+        }
+    }
+
     if let Some(sticker) = msg.sticker() {
         if msg.chat.is_group() || msg.chat.is_supergroup() {
             maybe_steal_sticker(&bot, &msg, sticker, user, &state).await?;
@@ -535,6 +543,33 @@ async fn generate_safe_reply(
     Ok(CODE_REFUSAL.to_string())
 }
 
+async fn remember_username(state: &AppState, user: &User) {
+    let user_id = i64::try_from(user.id.0).unwrap_or(i64::MAX);
+    if let Err(err) = store::set_username(&state.db, user_id, user.username.as_deref()).await {
+        warn!(error = %err, "No se pudo guardar el username");
+    }
+}
+
+/// Etiqueta a las personas con perfil que Mailo nombra. Solo en el chat con memoria; si la
+/// base falla, el mensaje sale tal cual.
+async fn tag_members(state: &AppState, chat_id: i64, text: &str) -> String {
+    if !memory_enabled(state.allowed_chat_id, chat_id) {
+        return text.to_string();
+    }
+    let tagged = async {
+        let directory = Directory::new(
+            store::all_profiles(&state.db).await?,
+            store::all_learned(&state.db).await?,
+        );
+        let usernames = store::all_usernames(&state.db).await?;
+        anyhow::Ok(directory.tag(text, &usernames))
+    };
+    tagged.await.unwrap_or_else(|err| {
+        warn!(error = %err, "No se pudo etiquetar a los mencionados");
+        text.to_string()
+    })
+}
+
 /// Envía un mensaje del bot (opcionalmente como respuesta) y lo guarda en el historial
 /// para que Mailo sea consciente de lo que dijo.
 async fn send_and_record(
@@ -544,13 +579,15 @@ async fn send_and_record(
     reply_to: Option<MessageId>,
     text: &str,
 ) -> ResponseResult<MessageId> {
-    let text = truncate_text(text, TELEGRAM_MAX_MESSAGE_CHARS);
-    let mut request = bot.send_message(chat_id, text.clone());
+    let tagged = tag_members(state, chat_id.0, text).await;
+    let mut request = bot.send_message(chat_id, truncate_text(&tagged, TELEGRAM_MAX_MESSAGE_CHARS));
     if let Some(id) = reply_to {
         request = request.reply_to(id);
     }
     let sent = request.await?;
 
+    // En el historial quedan los nombres, no las arrobas: es lo que el LLM reconoce.
+    let text = truncate_text(text, TELEGRAM_MAX_MESSAGE_CHARS);
     if let Err(err) = db::record_bot_message(
         &state.db,
         chat_id.0,
@@ -816,7 +853,16 @@ async fn recall_memory(
         BROTHER_USERNAME.to_string(),
         BOT_DISPLAY_NAME.to_string(),
     ];
+    let usernames = store::all_usernames(&state.db).await?;
     for mention in find_mentions(input.text) {
+        let member = usernames.iter().find(|(id, name)| {
+            name.eq_ignore_ascii_case(&mention.username) && directory.profile(**id).is_some()
+        });
+        if let Some((id, _)) = member {
+            ids.push(*id);
+            ignored.push(mention.original);
+            continue;
+        }
         if let Some(f) = db::get_fursona_by_username(&state.db, &mention.username).await? {
             ids.push(f.user_id);
             ignored.push(mention.original);
