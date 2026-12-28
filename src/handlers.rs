@@ -2,6 +2,7 @@ use crate::{
     db::{self, EventRecord, StoredMessage},
     llm::{LlmClient, LlmRoute},
     memory::{
+        facts, learning,
         recall::{self, Directory},
         store::{self, PendingQuestion, QuestionKind},
     },
@@ -25,8 +26,8 @@ use tokio::sync::Mutex;
 use tracing::{error, info, warn};
 
 const SPONTANEOUS_PROBABILITY: f64 = 0.45;
-const DIRECT_CONTEXT_LIMIT: i64 = 12;
-const SPONTANEOUS_CONTEXT_LIMIT: i64 = 18;
+const DIRECT_CONTEXT_LIMIT: i64 = 50;
+const SPONTANEOUS_CONTEXT_LIMIT: i64 = 50;
 const SUMMARY_HISTORY_LIMIT: i64 = 1000;
 const TELEGRAM_MAX_MESSAGE_CHARS: usize = 4000;
 const TELEGRAM_MAX_CAPTION_CHARS: usize = 1000;
@@ -51,6 +52,8 @@ const AGE_HISTORY_LIMIT: i64 = 500;
 /// Cuánto vale una pregunta de Mailo sobre alguien, y cada cuánto puede repetirla.
 const QUESTION_TTL_SECS: i64 = 24 * 3600;
 const MAX_TEACHINGS_PER_DAY: i64 = 10;
+/// Pausa entre mensajes de los que se aprende.
+const LEARNING_PAUSE: std::time::Duration = std::time::Duration::from_secs(20);
 /// Recuerdos que se buscan para cada respuesta.
 const MAX_MEMORIES: i64 = 4;
 const BROTHER_USERNAME: &str = "furmeets_bot";
@@ -171,6 +174,8 @@ pub struct AppState {
     /// Único chat donde se usa la memoria del grupo.
     pub allowed_chat_id: Option<i64>,
     pub sticker_odds: StickerOdds,
+    /// Turno para aprender de los mensajes, de uno en uno.
+    learning_turn: tokio::sync::Mutex<()>,
 }
 
 /// Probabilidades de los stickers; se pueden forzar por variable de entorno para probarlos.
@@ -209,6 +214,7 @@ impl AppState {
         sticker_odds: StickerOdds,
     ) -> Self {
         Self {
+            learning_turn: tokio::sync::Mutex::new(()),
             db,
             llm,
             http,
@@ -370,6 +376,7 @@ pub async fn handle_message(bot: Bot, msg: Message, state: Arc<AppState>) -> Res
         // Memoria del grupo: solo en el chat autorizado.
         let mut context = None;
         let mut question = None;
+        let mut learn = false;
         if memory_enabled(state.allowed_chat_id, chat_id) {
             match answer_pending(&state, &msg, text, user_id, now_ts).await {
                 Ok(Some(answer)) => {
@@ -377,6 +384,7 @@ pub async fn handle_message(bot: Bot, msg: Message, state: Arc<AppState>) -> Res
                     question = answer.follow_up;
                 }
                 Ok(None) => {
+                    learn = true;
                     let input = RecallInput {
                         text,
                         author_id: Some(user_id),
@@ -419,6 +427,19 @@ pub async fn handle_message(bot: Bot, msg: Message, state: Arc<AppState>) -> Res
             Err(err) => {
                 error!(error = %err, "Error generando respuesta directa");
             }
+        }
+        if learn {
+            let state = Arc::clone(&state);
+            let text = text.to_string();
+            let replied = reply_author_id(&msg, state.bot_id);
+            tokio::spawn(async move {
+                // Un turno a la vez, con pausa: el cupo por minuto de Groq es ante todo para responder.
+                let _turn = state.learning_turn.lock().await;
+                if let Err(err) = learn_from(&state, user_id, replied, &text, now_ts).await {
+                    warn!(error = %err, "No se pudo aprender del mensaje");
+                }
+                tokio::time::sleep(LEARNING_PAUSE).await;
+            });
         }
         return Ok(());
     }
@@ -843,7 +864,8 @@ async fn recall_memory(
     let directory = Directory::new(
         store::all_profiles(&state.db).await?,
         store::all_learned(&state.db).await?,
-    );
+    )
+    .with_knowledge(facts::load_knowledge(&state.db).await?);
     let (mut ids, others) = directory.mentioned(input.text);
     ids.extend(input.reply_author_id);
 
@@ -884,7 +906,14 @@ async fn recall_memory(
         Some(query) => store::search_memories(&state.db, &query, MAX_MEMORIES).await?,
         None => Vec::new(),
     };
-    let context = recall::build_context(&directory, input.author_id, &ids, &others, &memories);
+    let context = recall::build_context(
+        &directory,
+        input.author_id,
+        &ids,
+        &others,
+        &memories,
+        input.text,
+    );
 
     // Sin memoria cargada no tiene sentido preguntar por todo el mundo.
     let mut question = None;
@@ -916,6 +945,94 @@ async fn recall_memory(
     }
 
     Ok(Recalled { context, question })
+}
+
+/// Saca de un mensaje dirigido a Mailo lo que dice sobre alguien y actualiza su perfil. No se
+/// escribe contenido en los logs.
+async fn learn_from(
+    state: &AppState,
+    author: i64,
+    reply_author: Option<i64>,
+    text: &str,
+    now_ts: i64,
+) -> anyhow::Result<()> {
+    let directory = Directory::new(store::all_profiles(&state.db).await?, Vec::new())
+        .with_knowledge(facts::load_knowledge(&state.db).await?);
+    let mut ids = directory.mentioned(text).0;
+    ids.extend(reply_author);
+    ids.retain(|id| *id != author && directory.profile(*id).is_some());
+    ids.dedup();
+    ids.truncate(3);
+    if looks_like_prompt_injection(text) || !learning::worth_learning(text, !ids.is_empty()) {
+        return Ok(());
+    }
+
+    let mut prompt = String::new();
+    for id in std::iter::once(author).chain(ids.iter().copied()) {
+        let name = if id == author {
+            "yo"
+        } else {
+            directory.profile(id).map_or("?", |p| p.name.as_str())
+        };
+        let known = learning::known_facts(&state.db, id).await?;
+        prompt.push_str(&format!("Datos conocidos de {name}:\n{known}\n"));
+    }
+    prompt.push_str(&format!(
+        "Mensaje del autor (\"yo\"): {}",
+        sanitize_single_line(text)
+    ));
+
+    // Fecha de Colombia: los "dos días distintos" se cuentan como los vive el grupo.
+    let day = chrono::DateTime::from_timestamp(now_ts - 5 * 3600, 0)
+        .map(|d| d.format("%Y-%m-%d").to_string())
+        .unwrap_or_default();
+    let reply = state.llm.extract_facts(&prompt).await?;
+    for mut claim in learning::parse_claims(&reply) {
+        let subject = if recall::normalize(&claim.sobre) == "yo" {
+            Some(author)
+        } else {
+            directory.find_member(&claim.sobre)
+        };
+        // Solo sobre quien habla o sobre alguien nombrado en el mensaje.
+        let Some(subject) = subject.filter(|s| *s == author || ids.contains(s)) else {
+            continue;
+        };
+        claim.con = claim
+            .con
+            .as_deref()
+            .and_then(|name| directory.find_member(name))
+            .and_then(|id| directory.profile(id))
+            .map(|p| p.name.clone());
+        if claim.dimension == "relacion" && claim.con.is_none() {
+            continue;
+        }
+        let event = (claim.dimension == "meet" && subject == author)
+            .then(|| directory.knowledge.event_in(&claim.texto))
+            .flatten();
+        let outcome = match event {
+            Some((event, _)) => {
+                let attended = claim.accion != "niega";
+                learning::set_attendance(
+                    &state.db,
+                    author,
+                    &event.title,
+                    &event.date,
+                    attended,
+                    &day,
+                    now_ts,
+                )
+                .await?
+            }
+            None => learning::apply(&state.db, author, subject, &claim, &day, now_ts).await?,
+        };
+        if outcome == learning::Outcome::Applied {
+            if let Some(memories) = learning::memories_to_compact(&state.db, subject).await? {
+                let summary = state.llm.compact_memories(&memories).await?;
+                learning::save_summary(&state.db, subject, &summary, now_ts).await?;
+            }
+        }
+    }
+    Ok(())
 }
 
 struct Answer {

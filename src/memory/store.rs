@@ -65,7 +65,7 @@ pub async fn init_schema(pool: &SqlitePool) -> anyhow::Result<()> {
             resolved INTEGER NOT NULL DEFAULT 0
         )",
     ];
-    for statement in STATEMENTS {
+    for statement in STATEMENTS.iter().chain(super::facts::SCHEMA) {
         sqlx::query(statement)
             .execute(pool)
             .await
@@ -226,14 +226,35 @@ pub async fn all_profiles(pool: &SqlitePool) -> anyhow::Result<Vec<Profile>> {
     .await
     .context("Error consultando perfiles")?;
 
+    let corrections: Vec<(i64, Option<String>, String)> =
+        sqlx::query_as("SELECT user_id, name, aliases FROM member_names")
+            .fetch_all(pool)
+            .await
+            .context("Error consultando los nombres corregidos")?;
+    let corrections: HashMap<i64, (Option<String>, String)> = corrections
+        .into_iter()
+        .map(|(id, name, aliases)| (id, (name, aliases)))
+        .collect();
+
     Ok(rows
         .into_iter()
-        .map(|r| Profile {
-            telegram_id: r.telegram_id,
-            name: r.name,
-            aliases: serde_json::from_str(&r.aliases).unwrap_or_default(),
-            nicknames: serde_json::from_str(&r.nicknames).unwrap_or_default(),
-            profile: r.profile,
+        .map(|r| {
+            let mut name = r.name;
+            let mut aliases: Vec<String> = serde_json::from_str(&r.aliases).unwrap_or_default();
+            if let Some((corrected, extra)) = corrections.get(&r.telegram_id) {
+                aliases.extend(serde_json::from_str::<Vec<String>>(extra).unwrap_or_default());
+                if let Some(corrected) = corrected {
+                    // El nombre del export se sigue reconociendo.
+                    aliases.push(std::mem::replace(&mut name, corrected.clone()));
+                }
+            }
+            Profile {
+                telegram_id: r.telegram_id,
+                name,
+                aliases,
+                nicknames: serde_json::from_str(&r.nicknames).unwrap_or_default(),
+                profile: r.profile,
+            }
         })
         .collect())
 }

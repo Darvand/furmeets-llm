@@ -35,6 +35,10 @@ async fn main() -> anyhow::Result<()> {
         return memory::run_import_history(&cli_args[1..]).await;
     }
 
+    if cli_args.first().map(String::as_str) == Some("perfil") {
+        return memory::profile::run_profile(&cli_args[1..]).await;
+    }
+
     let database_url = env::var("DATABASE_URL")
         .unwrap_or_else(|_| "sqlite:furry_medellin.db?mode=rwc".to_string());
     if cli_args.first().map(String::as_str) == Some("load-memory") {
@@ -44,6 +48,18 @@ async fn main() -> anyhow::Result<()> {
             Utc::now().timestamp(),
         )
         .await;
+    }
+    if cli_args.first().map(String::as_str) == Some("load-profiles") {
+        return memory::facts::run_load_profiles(
+            &cli_args[1..],
+            &database_url,
+            Utc::now().timestamp(),
+        )
+        .await;
+    }
+    // Un subcomando mal escrito no debe arrancar el bot: competiría con el de producción.
+    if let Some(unknown) = cli_args.first() {
+        anyhow::bail!("Subcomando desconocido: {unknown}");
     }
     let groq_api_key = env::var("GROQ_API_KEY").ok();
     let gemini_api_key = env::var("GEMINI_API_KEY").ok();

@@ -110,6 +110,18 @@ pub fn is_filler(text: &str) -> bool {
     FILLER_PHRASES.iter().any(|p| folded.contains(p))
 }
 
+/// Lo que no se guarda ni como chiste: el bot lo repetiría en el grupo.
+pub fn is_off_limits_joke(text: &str) -> bool {
+    let folded = fold(text);
+    ["suicid", "autolesion", "depresion", "comio a ", "follar", "culear"]
+        .iter()
+        .any(|t| folded.contains(t))
+        // Palabra completa: "bisexual" es un chiste de orientación, no sobre sexo.
+        || folded
+            .split(|c: char| !c.is_alphanumeric())
+            .any(|w| matches!(w, "sexo" | "sexual" | "sexuales"))
+}
+
 /// Quita de un texto (p. ej. un perfil generado) las oraciones sensibles o de puro relleno.
 pub fn strip_sensitive_sentences(text: &str) -> String {
     let mut kept: Vec<String> = Vec::new();

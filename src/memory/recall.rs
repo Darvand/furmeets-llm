@@ -4,6 +4,7 @@
 use std::collections::HashMap;
 
 use super::{
+    dimensions::Knowledge,
     extract::is_sensitive,
     store::{Learned, Memory, Profile},
 };
@@ -12,6 +13,8 @@ use super::{
 const MAX_CONTEXT_CHARS: usize = 2800;
 const MAX_AUTHOR_CHARS: usize = 600;
 const MAX_MENTIONED_CHARS: usize = 450;
+/// Con datos por dimensiones, o al preguntar por un evento, se deja más espacio.
+const MAX_ASKED_CHARS: usize = 700;
 const MAX_MEMORY_CHARS: usize = 250;
 const MAX_MENTIONED: usize = 3;
 const MAX_NOTES_PER_PERSON: usize = 3;
@@ -188,6 +191,8 @@ fn truncate(text: &str, max: usize) -> String {
 pub struct Directory {
     pub profiles: Vec<Profile>,
     pub learned: Vec<Learned>,
+    /// Perfiles por dimensiones; vacío si no se han cargado.
+    pub knowledge: Knowledge,
     /// (nombre normalizado, id del miembro o `None` si solo se conoce por lo aprendido).
     names: Vec<(String, Option<i64>)>,
 }
@@ -229,8 +234,18 @@ impl Directory {
         Self {
             profiles,
             learned,
+            knowledge: Knowledge::default(),
             names,
         }
+    }
+
+    pub fn with_knowledge(mut self, knowledge: Knowledge) -> Self {
+        self.knowledge = knowledge;
+        self
+    }
+
+    fn name_of(&self, id: i64) -> Option<&str> {
+        self.profile(id).map(|p| p.name.as_str())
     }
 
     pub fn profile(&self, id: i64) -> Option<&Profile> {
@@ -457,15 +472,20 @@ pub fn fts_query(text: &str) -> Option<String> {
     (!terms.is_empty()).then(|| terms.join(" OR "))
 }
 
-fn describe(directory: &Directory, id: i64, max: usize) -> Option<String> {
+fn describe(directory: &Directory, id: i64, text: &str, max: usize) -> Option<String> {
     let profile = directory.profile(id);
     let mut parts: Vec<String> = Vec::new();
     if let Some(p) = profile {
         if !p.nicknames.is_empty() {
             parts.push(format!("le dicen {}", p.nicknames.join(", ")));
         }
-        if let Some(text) = &p.profile {
-            parts.push(text.clone());
+        // Con datos por dimensiones solo va lo que viene al caso; si no, el perfil entero.
+        if directory.knowledge.knows(id) {
+            parts.extend(directory.knowledge.describe(id, text));
+        }
+        // Lo aprendido conversando complementa el perfil anterior, no lo reemplaza.
+        if !directory.knowledge.imported(id) {
+            parts.extend(p.profile.clone());
         }
     }
     let taught = directory
@@ -483,6 +503,10 @@ fn describe(directory: &Directory, id: i64, max: usize) -> Option<String> {
         return None;
     }
     let name = profile.map_or("?", |p| p.name.as_str());
+    let parts: Vec<&str> = parts
+        .iter()
+        .map(|p| p.trim_end_matches(['.', ' ']))
+        .collect();
     Some(truncate(&format!("{name}: {}", parts.join(". ")), max))
 }
 
@@ -493,18 +517,68 @@ pub fn build_context(
     mentioned_ids: &[i64],
     mentioned_others: &[String],
     memories: &[Memory],
+    text: &str,
 ) -> Option<String> {
     let mut lines: Vec<String> = Vec::new();
-
-    if let Some(line) = author_id.and_then(|id| describe(directory, id, MAX_AUTHOR_CHARS)) {
+    let knowledge = &directory.knowledge;
+    // Lo preguntado sobre otros no debe recortar lo que se sabe de quien habla.
+    let author_text = if mentioned_ids.iter().any(|id| Some(*id) != author_id) {
+        ""
+    } else {
+        text
+    };
+    if let Some(line) =
+        author_id.and_then(|id| describe(directory, id, author_text, MAX_AUTHOR_CHARS))
+    {
         lines.push(format!("Quien te habla: {line}"));
     }
     let others = mentioned_ids
         .iter()
         .filter(|id| Some(**id) != author_id)
-        .filter_map(|id| describe(directory, *id, MAX_MENTIONED_CHARS))
+        .filter_map(|id| {
+            let max = if knowledge.knows(*id) {
+                MAX_ASKED_CHARS
+            } else {
+                MAX_MENTIONED_CHARS
+            };
+            describe(directory, *id, text, max)
+        })
         .take(MAX_MENTIONED);
     lines.extend(others.map(|d| format!("Mencionado: {d}")));
+    if let Some((event, present)) = knowledge.event_in(text) {
+        let names: Vec<&str> = present
+            .iter()
+            .filter_map(|id| directory.name_of(*id))
+            .collect();
+        if !names.is_empty() {
+            lines.push(truncate(
+                &format!(
+                    "En «{}» ({}) estuvieron, que sepas: {}",
+                    event.title,
+                    event.date,
+                    names.join(", ")
+                ),
+                MAX_ASKED_CHARS,
+            ));
+        }
+    }
+    // Si no nombran a nadie, quizá hablen de alguien por algo suyo.
+    if directory.mentioned(text).0.is_empty() {
+        for (id, word, dimension, fact) in knowledge.related(text) {
+            if let (true, Some(name)) = (Some(id) != author_id, directory.name_of(id)) {
+                lines.push(truncate(
+                    &format!("«{word}» te recuerda a {name} ({dimension}: {fact})"),
+                    MAX_MEMORY_CHARS,
+                ));
+            }
+        }
+    }
+    if let Some(doubt) = author_id.and_then(|id| knowledge.doubt(id)) {
+        lines.push(truncate(
+            &format!("Duda que tienes sobre quien te habla: {doubt}"),
+            MAX_MEMORY_CHARS,
+        ));
+    }
     for name in mentioned_others.iter().take(MAX_MENTIONED) {
         let note = directory
             .learned
@@ -720,14 +794,14 @@ mod tests {
             detail: "x".repeat(1000),
             date: "2026-10-01".into(),
         };
-        let ctx = build_context(&d, Some(2), &[2, 1], &["pelusa".into()], &[memory]).unwrap();
+        let ctx = build_context(&d, Some(2), &[2, 1], &["pelusa".into()], &[memory], "").unwrap();
         assert!(ctx.contains("Quien te habla: Bruno"));
         assert!(ctx.contains("Mencionado: Cometa Azul: le dicen Chispas"));
         assert!(!ctx.contains("Mencionado: Bruno"));
         assert!(ctx.contains("Te contaron sobre Pelusa"));
         assert!(ctx.contains("Meet del parque"));
         assert!(ctx.chars().count() < MAX_CONTEXT_CHARS + 100);
-        assert_eq!(build_context(&d, None, &[], &[], &[]), None);
+        assert_eq!(build_context(&d, None, &[], &[], &[], ""), None);
     }
 
     #[test]
