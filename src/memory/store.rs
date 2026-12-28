@@ -2,7 +2,7 @@
 
 use anyhow::{bail, Context};
 use sqlx::{FromRow, SqlitePool};
-use std::path::Path;
+use std::{collections::HashMap, path::Path};
 
 use super::reduce::MemoryFile;
 
@@ -38,6 +38,11 @@ pub async fn init_schema(pool: &SqlitePool) -> anyhow::Result<()> {
             title, detail, tokenize = 'unicode61 remove_diacritics 2'
         )",
         "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
+        // Username de cada persona, para poder etiquetarla. El export no los trae.
+        "CREATE TABLE IF NOT EXISTS usernames (
+            user_id INTEGER PRIMARY KEY,
+            username TEXT NOT NULL
+        )",
         // Lo que Mailo aprende preguntando. Nunca pisa los perfiles importados.
         "CREATE TABLE IF NOT EXISTS learned_people (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -60,7 +65,7 @@ pub async fn init_schema(pool: &SqlitePool) -> anyhow::Result<()> {
             resolved INTEGER NOT NULL DEFAULT 0
         )",
     ];
-    for statement in STATEMENTS {
+    for statement in STATEMENTS.iter().chain(super::facts::SCHEMA) {
         sqlx::query(statement)
             .execute(pool)
             .await
@@ -221,16 +226,76 @@ pub async fn all_profiles(pool: &SqlitePool) -> anyhow::Result<Vec<Profile>> {
     .await
     .context("Error consultando perfiles")?;
 
+    let corrections: Vec<(i64, Option<String>, String)> =
+        sqlx::query_as("SELECT user_id, name, aliases FROM member_names")
+            .fetch_all(pool)
+            .await
+            .context("Error consultando los nombres corregidos")?;
+    let corrections: HashMap<i64, (Option<String>, String)> = corrections
+        .into_iter()
+        .map(|(id, name, aliases)| (id, (name, aliases)))
+        .collect();
+
     Ok(rows
         .into_iter()
-        .map(|r| Profile {
-            telegram_id: r.telegram_id,
-            name: r.name,
-            aliases: serde_json::from_str(&r.aliases).unwrap_or_default(),
-            nicknames: serde_json::from_str(&r.nicknames).unwrap_or_default(),
-            profile: r.profile,
+        .map(|r| {
+            let mut name = r.name;
+            let mut aliases: Vec<String> = serde_json::from_str(&r.aliases).unwrap_or_default();
+            if let Some((corrected, extra)) = corrections.get(&r.telegram_id) {
+                aliases.extend(serde_json::from_str::<Vec<String>>(extra).unwrap_or_default());
+                if let Some(corrected) = corrected {
+                    // El nombre del export se sigue reconociendo.
+                    aliases.push(std::mem::replace(&mut name, corrected.clone()));
+                }
+            }
+            Profile {
+                telegram_id: r.telegram_id,
+                name,
+                aliases,
+                nicknames: serde_json::from_str(&r.nicknames).unwrap_or_default(),
+                profile: r.profile,
+            }
         })
         .collect())
+}
+
+/// Guarda el `@username` actual de alguien (sin `@`); `None` si no tiene.
+pub async fn set_username(
+    pool: &SqlitePool,
+    user_id: i64,
+    username: Option<&str>,
+) -> anyhow::Result<()> {
+    // Un username es de una sola persona: si cambió de dueño, se le quita al anterior.
+    sqlx::query("DELETE FROM usernames WHERE user_id = ? OR lower(username) = lower(?)")
+        .bind(user_id)
+        .bind(username)
+        .execute(pool)
+        .await
+        .context("Error borrando el username anterior")?;
+    if let Some(username) = username {
+        sqlx::query("INSERT OR REPLACE INTO usernames (user_id, username) VALUES (?, ?)")
+            .bind(user_id)
+            .bind(username)
+            .execute(pool)
+            .await
+            .context("Error guardando el username")?;
+    }
+    Ok(())
+}
+
+/// Username de cada persona conocida. Los vistos en el grupo mandan sobre los de `/fursona`.
+pub async fn all_usernames(pool: &SqlitePool) -> anyhow::Result<HashMap<i64, String>> {
+    let rows: Vec<(i64, String)> = sqlx::query_as(
+        "SELECT user_id, username FROM fursonas
+         WHERE lower(username) NOT IN (SELECT lower(username) FROM usernames)
+           AND user_id NOT IN (SELECT user_id FROM usernames)
+         UNION ALL
+         SELECT user_id, username FROM usernames",
+    )
+    .fetch_all(pool)
+    .await
+    .context("Error consultando usernames")?;
+    Ok(rows.into_iter().collect())
 }
 
 /// Recuerdos que coinciden con la consulta FTS5, los más relevantes primero.
@@ -503,6 +568,26 @@ mod tests {
         assert_eq!(all_profiles(&pool).await.unwrap()[0].aliases, vec!["Lobi"]);
         // Lo aprendido sobrevive a una nueva carga.
         assert_eq!(all_learned(&pool).await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn usernames_se_actualizan_y_no_se_duplican() {
+        let pool = crate::db::init_pool("sqlite::memory:").await.unwrap();
+        crate::db::upsert_fursona(&pool, 1, "de_fursona", "zorro", None, 1)
+            .await
+            .unwrap();
+        assert_eq!(all_usernames(&pool).await.unwrap()[&1], "de_fursona");
+
+        set_username(&pool, 1, Some("Nuevo_User")).await.unwrap();
+        assert_eq!(all_usernames(&pool).await.unwrap()[&1], "Nuevo_User");
+
+        set_username(&pool, 2, Some("nuevo_user")).await.unwrap();
+        let users = all_usernames(&pool).await.unwrap();
+        assert_eq!(users[&2], "nuevo_user");
+        assert_eq!(users[&1], "de_fursona");
+
+        set_username(&pool, 2, None).await.unwrap();
+        assert!(!all_usernames(&pool).await.unwrap().contains_key(&2));
     }
 
     #[tokio::test]

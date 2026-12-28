@@ -5,11 +5,18 @@
 //! ningún mensaje en los logs.
 
 mod chunk;
+pub mod dimensions;
+mod events;
 mod export;
 mod extract;
+pub mod facts;
+pub mod learning;
 mod ollama;
+pub mod profile;
 pub mod recall;
 mod reduce;
+mod social;
+mod species;
 pub mod store;
 
 use anyhow::{bail, Context};
@@ -252,6 +259,7 @@ pub async fn run_import_history(raw_args: &[String]) -> anyhow::Result<()> {
             months: args.months,
             exclude_names: args.exclude_names.clone(),
             exclude_ids: args.exclude_ids.clone(),
+            max_message_chars: export::MAX_MESSAGE_CHARS,
         },
     )?;
     let export::Corpus {
@@ -567,6 +575,7 @@ mod tests {
                 ts: i,
                 speaker: 0,
                 text: i.to_string(),
+                ..Default::default()
             })
             .collect();
         let slice = pilot_slice(msgs.clone(), 20);

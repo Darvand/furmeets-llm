@@ -1,7 +1,10 @@
 //! Uso de la memoria al responder: a quién mencionan, qué contexto va en el prompt y cómo se
 //! interpretan las respuestas a "¿quién es?". Todo es lógica sobre datos ya leídos de la base.
 
+use std::collections::HashMap;
+
 use super::{
+    dimensions::Knowledge,
     extract::is_sensitive,
     store::{Learned, Memory, Profile},
 };
@@ -10,6 +13,8 @@ use super::{
 const MAX_CONTEXT_CHARS: usize = 2800;
 const MAX_AUTHOR_CHARS: usize = 600;
 const MAX_MENTIONED_CHARS: usize = 450;
+/// Con datos por dimensiones, o al preguntar por un evento, se deja más espacio.
+const MAX_ASKED_CHARS: usize = 700;
 const MAX_MEMORY_CHARS: usize = 250;
 const MAX_MENTIONED: usize = 3;
 const MAX_NOTES_PER_PERSON: usize = 3;
@@ -17,6 +22,16 @@ const MAX_QUERY_TERMS: usize = 8;
 const MAX_NOTE_CHARS: usize = 200;
 /// Similitud Jaro-Winkler mínima para preguntar "¿hablas de X?".
 const SIMILAR_THRESHOLD: f64 = 0.88;
+
+/// Tope de personas que Mailo etiqueta en un mismo mensaje, para no notificar a medio grupo.
+const MAX_TAGS: usize = 3;
+
+/// Especies y palabras corrientes que pueden ser apodo de alguien: solas no etiquetan a nadie,
+/// porque casi siempre se usan en su sentido normal.
+const NEVER_TAG: &[&str] = &[
+    "amor", "angel", "cielo", "conejo", "dragon", "gata", "gato", "husky", "leon", "lince", "loba",
+    "lobo", "luna", "nube", "ocelote", "oso", "panda", "perro", "rey", "tigre", "zorra", "zorro",
+];
 
 /// Palabras que nunca se toman como nombre de alguien ni como término de búsqueda.
 const COMMON_WORDS: &[&str] = &[
@@ -176,6 +191,8 @@ fn truncate(text: &str, max: usize) -> String {
 pub struct Directory {
     pub profiles: Vec<Profile>,
     pub learned: Vec<Learned>,
+    /// Perfiles por dimensiones; vacío si no se han cargado.
+    pub knowledge: Knowledge,
     /// (nombre normalizado, id del miembro o `None` si solo se conoce por lo aprendido).
     names: Vec<(String, Option<i64>)>,
 }
@@ -217,8 +234,18 @@ impl Directory {
         Self {
             profiles,
             learned,
+            knowledge: Knowledge::default(),
             names,
         }
+    }
+
+    pub fn with_knowledge(mut self, knowledge: Knowledge) -> Self {
+        self.knowledge = knowledge;
+        self
+    }
+
+    fn name_of(&self, id: i64) -> Option<&str> {
+        self.profile(id).map(|p| p.name.as_str())
     }
 
     pub fn profile(&self, id: i64) -> Option<&Profile> {
@@ -256,6 +283,78 @@ impl Directory {
         (ids, others)
     }
 
+    /// Miembro con perfil al que se refiere `key`; `None` si nadie o si lo comparten varios.
+    fn only_profile(&self, key: &str) -> Option<i64> {
+        let mut ids = self
+            .names
+            .iter()
+            .filter(|(name, _)| name == key)
+            .filter_map(|(_, id)| *id);
+        let id = ids.next()?;
+        (ids.all(|other| other == id) && self.profile(id).is_some()).then_some(id)
+    }
+
+    /// Cambia el nombre o apodo de los miembros con perfil por su `@username` para que Telegram
+    /// les avise. Solo la primera vez que aparece cada uno y hasta `MAX_TAGS` personas.
+    pub fn tag(&self, text: &str, usernames: &HashMap<i64, String>) -> String {
+        let words = word_spans(text);
+        let longest = self
+            .names
+            .iter()
+            .map(|(name, _)| name.split(' ').count())
+            .max()
+            .unwrap_or(0);
+        let mut out = String::with_capacity(text.len());
+        let mut copied = 0;
+        let mut tagged: Vec<i64> = Vec::new();
+        let mut i = 0;
+
+        while i < words.len() && tagged.len() < MAX_TAGS {
+            // El nombre más largo gana: "Cometa Azul" antes que "Cometa".
+            let found = (1..=longest.min(words.len() - i)).rev().find_map(|len| {
+                let slice = &words[i..i + len];
+                let joined = slice
+                    .windows(2)
+                    .all(|w| text[w[0].1..w[1].0].chars().all(|c| c == ' ' || c == '-'));
+                if !joined {
+                    return None;
+                }
+                let key = slice
+                    .iter()
+                    .map(|&(start, end)| normalize(&text[start..end]))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                if NEVER_TAG.contains(&key.as_str()) {
+                    return None;
+                }
+                self.only_profile(&key).map(|id| (len, id))
+            });
+            let Some((len, id)) = found else {
+                i += 1;
+                continue;
+            };
+            let (mut start, end) = (words[i].0, words[i + len - 1].1);
+            i += len;
+            let Some(username) = usernames.get(&id) else {
+                continue;
+            };
+            if tagged.contains(&id) {
+                continue;
+            }
+            tagged.push(id);
+            // Si ya venía como "@apodo", la arroba se reemplaza junto con el apodo.
+            if text[..start].ends_with('@') {
+                start -= 1;
+            }
+            out.push_str(&text[copied..start]);
+            out.push('@');
+            out.push_str(username);
+            copied = end;
+        }
+        out.push_str(&text[copied..]);
+        out
+    }
+
     /// Hasta 3 miembros con un nombre parecido a `name` (errores de tipeo o copias distintas).
     pub fn similar(&self, name: &str) -> Vec<(i64, String)> {
         let key = normalize(name);
@@ -279,6 +378,23 @@ impl Directory {
         }
         out
     }
+}
+
+/// Posiciones en bytes de cada palabra (letras, números y `_`).
+fn word_spans(text: &str) -> Vec<(usize, usize)> {
+    let mut spans = Vec::new();
+    let mut start = None;
+    for (i, c) in text.char_indices() {
+        if c.is_alphanumeric() || c == '_' {
+            start.get_or_insert(i);
+        } else if let Some(from) = start.take() {
+            spans.push((from, i));
+        }
+    }
+    if let Some(from) = start {
+        spans.push((from, text.len()));
+    }
+    spans
 }
 
 /// Primer nombre por el que preguntan y que no está en el directorio. `ignored` son usernames
@@ -356,15 +472,20 @@ pub fn fts_query(text: &str) -> Option<String> {
     (!terms.is_empty()).then(|| terms.join(" OR "))
 }
 
-fn describe(directory: &Directory, id: i64, max: usize) -> Option<String> {
+fn describe(directory: &Directory, id: i64, text: &str, max: usize) -> Option<String> {
     let profile = directory.profile(id);
     let mut parts: Vec<String> = Vec::new();
     if let Some(p) = profile {
         if !p.nicknames.is_empty() {
             parts.push(format!("le dicen {}", p.nicknames.join(", ")));
         }
-        if let Some(text) = &p.profile {
-            parts.push(text.clone());
+        // Con datos por dimensiones solo va lo que viene al caso; si no, el perfil entero.
+        if directory.knowledge.knows(id) {
+            parts.extend(directory.knowledge.describe(id, text));
+        }
+        // Lo aprendido conversando complementa el perfil anterior, no lo reemplaza.
+        if !directory.knowledge.imported(id) {
+            parts.extend(p.profile.clone());
         }
     }
     let taught = directory
@@ -382,6 +503,10 @@ fn describe(directory: &Directory, id: i64, max: usize) -> Option<String> {
         return None;
     }
     let name = profile.map_or("?", |p| p.name.as_str());
+    let parts: Vec<&str> = parts
+        .iter()
+        .map(|p| p.trim_end_matches(['.', ' ']))
+        .collect();
     Some(truncate(&format!("{name}: {}", parts.join(". ")), max))
 }
 
@@ -392,18 +517,68 @@ pub fn build_context(
     mentioned_ids: &[i64],
     mentioned_others: &[String],
     memories: &[Memory],
+    text: &str,
 ) -> Option<String> {
     let mut lines: Vec<String> = Vec::new();
-
-    if let Some(line) = author_id.and_then(|id| describe(directory, id, MAX_AUTHOR_CHARS)) {
+    let knowledge = &directory.knowledge;
+    // Lo preguntado sobre otros no debe recortar lo que se sabe de quien habla.
+    let author_text = if mentioned_ids.iter().any(|id| Some(*id) != author_id) {
+        ""
+    } else {
+        text
+    };
+    if let Some(line) =
+        author_id.and_then(|id| describe(directory, id, author_text, MAX_AUTHOR_CHARS))
+    {
         lines.push(format!("Quien te habla: {line}"));
     }
     let others = mentioned_ids
         .iter()
         .filter(|id| Some(**id) != author_id)
-        .filter_map(|id| describe(directory, *id, MAX_MENTIONED_CHARS))
+        .filter_map(|id| {
+            let max = if knowledge.knows(*id) {
+                MAX_ASKED_CHARS
+            } else {
+                MAX_MENTIONED_CHARS
+            };
+            describe(directory, *id, text, max)
+        })
         .take(MAX_MENTIONED);
     lines.extend(others.map(|d| format!("Mencionado: {d}")));
+    if let Some((event, present)) = knowledge.event_in(text) {
+        let names: Vec<&str> = present
+            .iter()
+            .filter_map(|id| directory.name_of(*id))
+            .collect();
+        if !names.is_empty() {
+            lines.push(truncate(
+                &format!(
+                    "En «{}» ({}) estuvieron, que sepas: {}",
+                    event.title,
+                    event.date,
+                    names.join(", ")
+                ),
+                MAX_ASKED_CHARS,
+            ));
+        }
+    }
+    // Si no nombran a nadie, quizá hablen de alguien por algo suyo.
+    if directory.mentioned(text).0.is_empty() {
+        for (id, word, dimension, fact) in knowledge.related(text) {
+            if let (true, Some(name)) = (Some(id) != author_id, directory.name_of(id)) {
+                lines.push(truncate(
+                    &format!("«{word}» te recuerda a {name} ({dimension}: {fact})"),
+                    MAX_MEMORY_CHARS,
+                ));
+            }
+        }
+    }
+    if let Some(doubt) = author_id.and_then(|id| knowledge.doubt(id)) {
+        lines.push(truncate(
+            &format!("Duda que tienes sobre quien te habla: {doubt}"),
+            MAX_MEMORY_CHARS,
+        ));
+    }
     for name in mentioned_others.iter().take(MAX_MENTIONED) {
         let note = directory
             .learned
@@ -529,6 +704,46 @@ mod tests {
     }
 
     #[test]
+    fn etiqueta_a_los_miembros_con_perfil() {
+        let d = directory();
+        let users = HashMap::from([(1, "Cometa_A".to_string()), (2, "bruno_x".to_string())]);
+        assert_eq!(
+            d.tag("jaja Cometa Azul y brúno, que hacen", &users),
+            "jaja @Cometa_A y @bruno_x, que hacen"
+        );
+        // Solo la primera vez, y un "@apodo" inventado se corrige.
+        assert_eq!(
+            d.tag("@chispas ven, chispas!", &users),
+            "@Cometa_A ven, chispas!"
+        );
+        // Sin perfil, sin username o ya etiquetado: se deja igual.
+        for text in ["pelusa y brunolandia", "hola @bruno_x", "cometa_azul"] {
+            assert_eq!(d.tag(text, &users), text);
+        }
+        assert_eq!(d.tag("hola bruno", &HashMap::new()), "hola bruno");
+    }
+
+    #[test]
+    fn no_etiqueta_nombres_dudosos_ni_a_demasiados() {
+        let d = Directory::new(
+            vec![
+                profile(1, "Ana Uno", "Lobo"),
+                profile(2, "Beto", "Pipe"),
+                profile(3, "Caro", "Pipe"),
+                profile(4, "Dani", ""),
+                profile(5, "Emma", ""),
+            ],
+            vec![],
+        );
+        let users: HashMap<i64, String> = (1..=5).map(|i| (i, format!("user{i}"))).collect();
+        assert_eq!(d.tag("un lobo y pipe", &users), "un lobo y pipe");
+        assert_eq!(
+            d.tag("beto caro dani emma", &users),
+            "@user2 @user3 @user4 emma"
+        );
+    }
+
+    #[test]
     fn distingue_parecido_de_desconocido() {
         let d = directory();
         assert_eq!(
@@ -579,14 +794,14 @@ mod tests {
             detail: "x".repeat(1000),
             date: "2026-10-01".into(),
         };
-        let ctx = build_context(&d, Some(2), &[2, 1], &["pelusa".into()], &[memory]).unwrap();
+        let ctx = build_context(&d, Some(2), &[2, 1], &["pelusa".into()], &[memory], "").unwrap();
         assert!(ctx.contains("Quien te habla: Bruno"));
         assert!(ctx.contains("Mencionado: Cometa Azul: le dicen Chispas"));
         assert!(!ctx.contains("Mencionado: Bruno"));
         assert!(ctx.contains("Te contaron sobre Pelusa"));
         assert!(ctx.contains("Meet del parque"));
         assert!(ctx.chars().count() < MAX_CONTEXT_CHARS + 100);
-        assert_eq!(build_context(&d, None, &[], &[], &[]), None);
+        assert_eq!(build_context(&d, None, &[], &[], &[], ""), None);
     }
 
     #[test]

@@ -189,6 +189,7 @@ mod tests {
             ts,
             speaker,
             text: text.to_string(),
+            ..Default::default()
         }
     }
 

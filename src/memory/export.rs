@@ -20,10 +20,16 @@ use std::{
 };
 
 /// Máximo de caracteres que se conservan de cada mensaje (los muy largos son pegados y ruido).
-const MAX_MESSAGE_CHARS: usize = 300;
+pub const MAX_MESSAGE_CHARS: usize = 300;
 
 #[derive(Debug, Deserialize)]
 struct RawMessage {
+    #[serde(default)]
+    id: i64,
+    #[serde(default)]
+    reply_to_message_id: Option<i64>,
+    #[serde(default)]
+    forwarded_from: serde_json::Value,
     #[serde(rename = "type", default)]
     kind: String,
     #[serde(default)]
@@ -34,11 +40,30 @@ struct RawMessage {
     from_id: Option<String>,
     #[serde(default)]
     text: serde_json::Value,
+    /// Mensajes de servicio: `pin_message` y el id del mensaje fijado.
+    #[serde(default)]
+    action: Option<String>,
+    #[serde(default)]
+    message_id: Option<i64>,
+    #[serde(default)]
+    poll: serde_json::Value,
+    #[serde(default)]
+    reactions: serde_json::Value,
 }
 
 /// Mensaje de usuario ya limpio.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ChatMessage {
+    /// Id del mensaje en el export.
+    pub id: i64,
+    /// Id del mensaje al que responde.
+    pub reply_to: Option<i64>,
+    /// Ids de Telegram mencionados sin `@username` (menciones por nombre).
+    pub mentions: Vec<i64>,
+    /// Reenviado: el texto no es de quien lo envía.
+    pub forwarded: bool,
+    /// Ids de quienes reaccionaron (el export solo trae los más recientes).
+    pub reactors: Vec<i64>,
     /// Segundos Unix (la hora local del export se trata como UTC; solo importan las diferencias).
     pub ts: i64,
     /// Índice dentro de `Corpus::speakers`.
@@ -79,6 +104,8 @@ pub struct LoadOptions {
     pub exclude_names: Vec<String>,
     /// Ids de Telegram a excluir.
     pub exclude_ids: Vec<i64>,
+    /// Máximo de caracteres por mensaje.
+    pub max_message_chars: usize,
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -104,7 +131,12 @@ fn phone_regex() -> &'static Regex {
 
 /// Quita datos personales (enlaces, correos y teléfonos) y normaliza espacios.
 /// Los números con menos de 9 dígitos (fechas, precios, estaturas) se conservan.
+#[cfg(test)]
 pub fn clean_text(raw: &str) -> String {
+    clean_text_up_to(raw, MAX_MESSAGE_CHARS)
+}
+
+fn clean_text_up_to(raw: &str, max_chars: usize) -> String {
     let no_urls = url_regex().replace_all(raw, "[enlace]");
     let no_emails = email_regex().replace_all(&no_urls, "[correo]");
     let no_phones = phone_regex().replace_all(&no_emails, |caps: &regex::Captures| {
@@ -116,8 +148,8 @@ pub fn clean_text(raw: &str) -> String {
         }
     });
     let collapsed = no_phones.split_whitespace().collect::<Vec<_>>().join(" ");
-    if collapsed.chars().count() > MAX_MESSAGE_CHARS {
-        collapsed.chars().take(MAX_MESSAGE_CHARS).collect()
+    if collapsed.chars().count() > max_chars {
+        collapsed.chars().take(max_chars).collect()
     } else {
         collapsed
     }
@@ -147,9 +179,122 @@ pub fn is_only_placeholders(text: &str) -> bool {
         .all(|w| matches!(w, "[enlace]" | "[correo]" | "[tel]"))
 }
 
+/// Ids de las menciones por nombre (`mention_name`) dentro de `text`.
+fn mentioned_ids(value: &serde_json::Value) -> Vec<i64> {
+    let Some(parts) = value.as_array() else {
+        return Vec::new();
+    };
+    parts
+        .iter()
+        .filter_map(|p| p.get("user_id").and_then(|id| id.as_i64()))
+        .collect()
+}
+
 /// `from_id` de usuario ("user123") a su número. Canales, anónimos y otros devuelven `None`.
 pub fn parse_user_id(from_id: &str) -> Option<i64> {
     from_id.strip_prefix("user")?.parse().ok()
+}
+
+fn reactor_ids(reactions: &serde_json::Value) -> Vec<i64> {
+    let mut ids: Vec<i64> = reactions
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|r| r.get("recent")?.as_array())
+        .flatten()
+        .filter_map(|who| parse_user_id(who.get("from_id")?.as_str()?))
+        .collect();
+    ids.sort_unstable();
+    ids.dedup();
+    ids
+}
+
+/// "Encuesta: pregunta [opción: votos, ...]". El export no dice quién votó qué.
+fn poll_text(poll: &serde_json::Value) -> Option<String> {
+    let question = poll.get("question").map(flatten_text)?;
+    let answers: Vec<String> = poll
+        .get("answers")?
+        .as_array()?
+        .iter()
+        .filter_map(|a| {
+            let text = a.get("text").map(flatten_text)?;
+            let voters = a.get("voters").and_then(|v| v.as_u64()).unwrap_or(0);
+            Some(format!("{text}: {voters}"))
+        })
+        .collect();
+    Some(format!("Encuesta: {question} [{}]", answers.join(", ")))
+}
+
+/// Un mensaje fijado en el grupo.
+#[derive(Debug, Clone, Default)]
+pub struct Pinned {
+    pub id: i64,
+    /// Cuándo se publicó.
+    pub ts: i64,
+    pub author: Option<i64>,
+    pub text: String,
+    /// Pregunta y opciones, si es una encuesta.
+    pub poll: Option<String>,
+    pub reactors: Vec<i64>,
+}
+
+/// Mensajes fijados dentro de la ventana. Recorre el archivo dos veces porque el aviso de fijado
+/// llega después del mensaje.
+pub fn load_pins(path: &Path, months: u32, max_chars: usize) -> anyhow::Result<Vec<Pinned>> {
+    let open = || -> anyhow::Result<BufReader<File>> {
+        let file =
+            File::open(path).with_context(|| format!("no se pudo abrir {}", path.display()))?;
+        Ok(BufReader::with_capacity(1 << 20, file))
+    };
+    load_pins_from(open()?, open()?, months, max_chars)
+}
+
+fn load_pins_from<R: std::io::Read>(
+    first: R,
+    second: R,
+    months: u32,
+    max_chars: usize,
+) -> anyhow::Result<Vec<Pinned>> {
+    let mut pins: Vec<(NaiveDateTime, i64)> = Vec::new();
+    let mut latest: Option<NaiveDateTime> = None;
+    stream_messages(first, |raw| {
+        let Some(dt) = parse_date(&raw.date) else {
+            return;
+        };
+        latest = latest.max(Some(dt));
+        if raw.action.as_deref() == Some("pin_message") {
+            pins.extend(raw.message_id.map(|id| (dt, id)));
+        }
+    })?;
+    let latest = latest.context("el export no contiene mensajes con fecha")?;
+    let cutoff = latest
+        .checked_sub_months(Months::new(months))
+        .unwrap_or(latest);
+    let wanted: HashSet<i64> = pins
+        .into_iter()
+        .filter(|(dt, _)| *dt >= cutoff)
+        .map(|(_, id)| id)
+        .collect();
+
+    let mut out = Vec::new();
+    stream_messages(second, |raw| {
+        if raw.kind != "message" || !wanted.contains(&raw.id) {
+            return;
+        }
+        let Some(dt) = parse_date(&raw.date) else {
+            return;
+        };
+        out.push(Pinned {
+            id: raw.id,
+            ts: dt.and_utc().timestamp(),
+            author: raw.from_id.as_deref().and_then(parse_user_id),
+            text: clean_text_up_to(&flatten_text(&raw.text), max_chars),
+            poll: poll_text(&raw.poll).map(|p| clean_text_up_to(&p, max_chars)),
+            reactors: reactor_ids(&raw.reactions),
+        });
+    })?;
+    out.sort_by_key(|p| p.ts);
+    Ok(out)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -226,6 +371,11 @@ fn parse_date(date: &str) -> Option<NaiveDateTime> {
 }
 
 struct Candidate {
+    msg_id: i64,
+    reply_to: Option<i64>,
+    mentions: Vec<i64>,
+    forwarded: bool,
+    reactors: Vec<i64>,
     ts: i64,
     id: i64,
     name: String,
@@ -257,11 +407,16 @@ pub fn load_corpus_from<R: std::io::Read>(reader: R, opts: &LoadOptions) -> anyh
         let Some(id) = raw.from_id.as_deref().and_then(parse_user_id) else {
             return;
         };
-        let text = clean_text(&flatten_text(&raw.text));
+        let text = clean_text_up_to(&flatten_text(&raw.text), opts.max_message_chars);
         if text.is_empty() || is_only_placeholders(&text) {
             return;
         }
         candidates.push(Candidate {
+            msg_id: raw.id,
+            reply_to: raw.reply_to_message_id,
+            mentions: mentioned_ids(&raw.text),
+            forwarded: !raw.forwarded_from.is_null(),
+            reactors: reactor_ids(&raw.reactions),
             ts: dt.and_utc().timestamp(),
             id,
             name: raw.from.unwrap_or_default().trim().to_string(),
@@ -333,6 +488,11 @@ pub fn load_corpus_from<R: std::io::Read>(reader: R, opts: &LoadOptions) -> anyh
         });
         speakers[speaker].message_count += 1;
         messages.push(ChatMessage {
+            id: c.msg_id,
+            reply_to: c.reply_to,
+            mentions: c.mentions,
+            forwarded: c.forwarded,
+            reactors: c.reactors,
             ts: c.ts,
             speaker,
             text: c.text,
@@ -424,6 +584,7 @@ mod tests {
             months: 1,
             exclude_names: vec!["robot".to_string()],
             exclude_ids: vec![],
+            max_message_chars: MAX_MESSAGE_CHARS,
         };
         let corpus = load_corpus_from(EXPORT.as_bytes(), &opts).unwrap();
 
@@ -450,6 +611,7 @@ mod tests {
             months: 12,
             exclude_names: vec![],
             exclude_ids: vec![1, 2],
+            max_message_chars: MAX_MESSAGE_CHARS,
         };
         let corpus = load_corpus_from(EXPORT.as_bytes(), &opts).unwrap();
         assert!(corpus
@@ -459,11 +621,29 @@ mod tests {
     }
 
     #[test]
+    fn lee_los_fijados_con_encuesta_y_reacciones() {
+        let export = r#"{"messages": [
+          {"id":1,"type":"message","date":"2026-12-01T10:00:00","from":"Ana","from_id":"user2",
+           "text":"","poll":{"question":"Meet?","answers":[{"text":"Si","voters":3}]},
+           "reactions":[{"type":"emoji","count":1,"recent":[{"from_id":"user4"}]}]},
+          {"id":2,"type":"service","date":"2026-12-01T10:01:00","action":"pin_message","message_id":1}
+        ]}"#;
+        let pins = load_pins_from(export.as_bytes(), export.as_bytes(), 12, 300).unwrap();
+        assert_eq!(pins.len(), 1);
+        assert_eq!(pins[0].poll.as_deref(), Some("Encuesta: Meet? [Si: 3]"));
+        assert_eq!(
+            (pins[0].author, pins[0].reactors.clone()),
+            (Some(2), vec![4])
+        );
+    }
+
+    #[test]
     fn load_corpus_rechaza_json_invalido() {
         let opts = LoadOptions {
             months: 6,
             exclude_names: vec![],
             exclude_ids: vec![],
+            max_message_chars: MAX_MESSAGE_CHARS,
         };
         assert!(load_corpus_from("[1,2,3]".as_bytes(), &opts).is_err());
     }
